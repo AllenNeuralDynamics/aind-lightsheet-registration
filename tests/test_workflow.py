@@ -8,7 +8,13 @@ import SimpleITK as sitk
 from aind_atlas_terminology import load
 from aind_registration_utils.ants_cli import LinearConfig, RegistrationConfig, SynConfig
 
-from aind_lightsheet_registration.ccf import ANNOTATION_BRAIN, ANNOTATION_TEMPLATE, COLOR_TABLE, CcfAtlas
+from aind_lightsheet_registration.ccf import (
+    ANNOTATION_BRAIN,
+    ANNOTATION_BRAIN_PAINTED,
+    ANNOTATION_TEMPLATE,
+    COLOR_TABLE,
+    CcfAtlas,
+)
 from aind_lightsheet_registration.reader import finish_downsampling, read_level
 from aind_lightsheet_registration.register import SIDECAR_NAME
 from aind_lightsheet_registration.workflow import IBL_NAMES, InputError, Tracing, register_fusion
@@ -17,6 +23,7 @@ from tests.test_register import ANTS_PATH, _ellipsoid, needs_ants
 
 TERMINOLOGY = load("2017")
 CP = TERMINOLOGY.term("CP").annotation_value
+ACB = TERMINOLOGY.term("ACB").annotation_value
 SHAPE_50 = (24, 28, 32)  # z, y, x of the template and the brain at 50 µm
 FAST = RegistrationConfig(
     linear=LinearConfig(iterations=[50, 20], shrink_factors=[2, 1], smoothing_sigmas=[1.0, 0.0]),
@@ -42,22 +49,25 @@ def _fusion(tmp_path) -> str:
 
 
 def _atlas(tmp_path, template: sitk.Image) -> CcfAtlas:
-    """CP in both hemispheres on the template at 25 µm, with an identity template -> CCF registration."""
+    """CP in both hemispheres inside ACB on the template at 25 µm, with an identity template -> CCF registration."""
     shape = tuple(2 * n for n in SHAPE_50)
     compact = np.zeros(shape, np.uint16)
     core = _ellipsoid(shape, [n / 2 for n in shape], [n * 0.3 for n in shape])
     x_index = np.indices(shape)[2]
     left_is_high_index = template.GetDirection()[0] > 0  # LPS +x is left
     left = (x_index >= shape[2] / 2) if left_is_high_index else (x_index < shape[2] / 2)
+    shell = _ellipsoid(shape, [n / 2 for n in shape], [n * 0.4 for n in shape]) & ~core
     compact[core & left] = 1
     compact[core & ~left] = 2
+    compact[shell & left] = 3
+    compact[shell & ~left] = 4
     annotation = sitk.GetImageFromArray(compact)
     annotation.SetSpacing([0.025] * 3)
     annotation.SetDirection(template.GetDirection())
     annotation.SetOrigin(template.GetOrigin())
     path = tmp_path / "ccf_25_lateralized_compact.nrrd"
     sitk.WriteImage(annotation, str(path))
-    np.savez(tmp_path / "ccf_25_lateralized_unique_vals.npz", unique_labels=np.array([0, -CP, CP]))
+    np.savez(tmp_path / "ccf_25_lateralized_unique_vals.npz", unique_labels=np.array([0, -CP, CP, -ACB, ACB]))
     to_ccf = tmp_path / "template_to_ccf"
     to_ccf.mkdir()
     sitk.WriteTransform(sitk.AffineTransform(3), str(to_ccf / "syn_0GenericAffine.mat"))
@@ -119,7 +129,7 @@ def test_a_traced_segment_becomes_a_one_sided_term_and_ccf_lands_on_the_brain(tm
         assert (out / "ccf_test" / name).is_file()
     assert (out / "ccf_test" / SIDECAR_NAME).is_file()
     brain_ccf = sitk.GetArrayFromImage(sitk.ReadImage(str(out / "ccf_annotation" / ANNOTATION_BRAIN)))
-    assert set(np.unique(brain_ccf)) == {0, 1, 2}
+    assert set(np.unique(brain_ccf)) == {0, 1, 2, 3, 4}
     assert (out / "ccf_annotation" / ANNOTATION_TEMPLATE).is_file()
     assert (out / "ccf_annotation" / COLOR_TABLE).is_file()
     assert json.loads((out / "run.json").read_text()) == record
@@ -133,3 +143,38 @@ def test_a_tracing_without_structures_is_refused_before_any_work(tmp_path):
         register_fusion("unused", {}, tmp_path / "out", template_image=tmp_path, atlas=atlas,
                         tracing=Tracing(tmp_path / "t.nii.gz"))  # fmt: skip
     assert not (tmp_path / "out").exists()
+
+
+@needs_ants
+def test_a_paint_segment_edits_only_the_painted_annotation(tmp_path):
+    uri, template_path, atlas, grid = _inputs(tmp_path)
+    # value 1: a blob straddling CP's edge on the right, painted as CP
+    array = np.zeros(SHAPE_50, np.uint8)
+    array[10:14, 12:16, 2:8] = 1
+    tracing_image = sitk.GetImageFromArray(array)
+    tracing_image.CopyInformation(grid)
+    sitk.WriteImage(tracing_image, str(tmp_path / "tracing.nii.gz"))
+    (tmp_path / "map.csv").write_text("segment,structure,weight\n1,CP,paint\n")
+
+    out = tmp_path / "out"
+    record = register_fusion(
+        uri,
+        ND_METADATA,
+        out,
+        template_image=template_path,
+        atlas=atlas,
+        tracing=Tracing(tmp_path / "tracing.nii.gz", label_map=tmp_path / "map.csv"),
+        frame="zarr",
+        config=FAST,
+        orientation_check=False,
+        threads=1,
+        ants_path=ANTS_PATH,
+    )
+
+    (painted,) = record["painted"]
+    assert painted["structure"] == "MBA:672" and painted["voxels_painted"] > 0
+    assert record["labels"] == [] and not (out / "registration" / "inputs" / "label_1_brain_sdm.nii.gz").exists()
+    plain = sitk.GetArrayFromImage(sitk.ReadImage(str(out / "ccf_annotation" / ANNOTATION_BRAIN)))
+    edited = sitk.GetArrayFromImage(sitk.ReadImage(str(out / "ccf_annotation" / ANNOTATION_BRAIN_PAINTED)))
+    changed = plain != edited
+    assert 0 < changed.sum() <= painted["voxels_painted"] + painted["voxels_vacated"]

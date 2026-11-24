@@ -34,7 +34,14 @@ def test_rows_of_a_segment_make_a_union(tmp_path):
     assert [t.abbreviation for t in sn.structures] == ["SNr", "SNc"]
     assert sn.weight == 0.5
     assert lgd.weight is None and lgd.slug == "visual_thalamus"
-    assert bleed.exclude and not bleed.structures
+    assert bleed.role == "exclude" and not bleed.structures
+
+
+def test_a_paint_segment_names_one_structure(tmp_path):
+    path = write_map(tmp_path, "segment,structure,weight,hemisphere\narms,aco,Paint,left\n")
+    (arms,) = read_label_map(path, CCF)
+    assert arms.role == "paint" and arms.hemisphere == "left"
+    assert [t.abbreviation for t in arms.structures] == ["aco"]
 
 
 def test_structures_name_their_subtree(tmp_path):
@@ -68,8 +75,9 @@ def test_every_unresolved_structure_is_reported(tmp_path):
         ("segment,structure,hemisphre\nA,LGd,left\n", "columns"),
         ("segment,structure,weight\nA,LGd,0.1\nA,SNr,0.2\n", "several weights"),
         ("segment,structure,weight\nA,LGd,exclude\n", "excluded"),
-        ("segment,structure,weight\nA,LGd,-1\n", "neither positive"),
-        ("segment,structure,weight\nA,LGd,high\n", "neither positive"),
+        ("segment,structure,weight\nA,LGd,-1\n", "not positive"),
+        ("segment,structure,weight\nA,LGd,high\n", "not positive"),
+        ("segment,structure,weight\nA,aco,paint\nA,act,\n", "paints one structure"),
         ("segment,structure,hemisphere\nA,LGd,up\n", "hemisphere"),
         ("segment,structure\nA,\n", "without a structure"),
         ("segment,structure\nA b,LGd\nA/b,SNr\n", "distinct"),

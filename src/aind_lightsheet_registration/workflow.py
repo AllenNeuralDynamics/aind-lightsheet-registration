@@ -3,7 +3,7 @@
 Results go under one directory: ``prepared/`` (the brain at the working resolution), ``registration/`` (ANTs's
 inputs, warped images and log), ``<transforms_name>/`` (the transforms and their sidecar, under the names IBL ephys
 alignment preprocessing reads), ``label/`` (both sides of each label term), ``exclude/``, ``ccf_annotation/`` (CCF
-structures on the template and the brain) and ``run.json``.
+structures on the template and the brain, and on the brain with paint segments applied) and ``run.json``.
 
 A tracing's segments each trace CCF structures in the brain; :mod:`~aind_lightsheet_registration.segments` reads the
 label map naming them. A segment's template side is the union of its structures' subtrees in the lateralized CCF
@@ -25,6 +25,7 @@ from aind_registration_utils.ants_cli import RegistrationConfig
 
 from aind_lightsheet_registration.ccf import (
     ANNOTATION_BRAIN,
+    ANNOTATION_BRAIN_PAINTED,
     ANNOTATION_TEMPLATE,
     COLOR_TABLE,
     CcfAtlas,
@@ -32,6 +33,7 @@ from aind_lightsheet_registration.ccf import (
     compact_on,
     grid_like,
     mean_x,
+    paint,
     signed_ids,
     write_color_table,
 )
@@ -168,7 +170,7 @@ def label_terms(
     signed = sitk.GetArrayFromImage(signed_image)
     terms, sides = [], {}
     for segment in segments:
-        if segment.exclude:
+        if segment.role != "trace":
             continue
         mask = masks[segment.name]
         side = choose_hemisphere(segment, left_fraction(mask, midline_x))
@@ -200,13 +202,7 @@ def excluded_tissue(named: dict[str, sitk.Image], out: Path, tissue: sitk.Image)
     """
     if not named:
         return None
-    errors = []
-    for name, part in named.items():
-        fraction = tissue_fraction(part, tissue)
-        if fraction < MIN_EXCLUDE_IN_TISSUE:
-            errors.append(f"exclude {name} has {fraction:.0%} of its voxels in tissue; was it drawn in this frame?")
-    if errors:
-        raise InputError("; ".join(errors))
+    check_in_tissue({f"exclude {name}": part for name, part in named.items()}, tissue)
     parts = list(named.values())
     union = parts[0]
     for part in parts[1:]:
@@ -216,6 +212,81 @@ def excluded_tissue(named: dict[str, sitk.Image], out: Path, tissue: sitk.Image)
     path = out / "exclude_zarr_frame.nii.gz"
     sitk.WriteImage(union, str(path), useCompression=True)
     return path
+
+
+def check_in_tissue(named: dict[str, sitk.Image], tissue: sitk.Image) -> None:
+    """Refuse masks lying mostly outside tissue, as one drawn in another frame does.
+
+    Raises
+    ------
+    InputError
+        Naming every such mask.
+    """
+    errors = []
+    for name, part in named.items():
+        fraction = tissue_fraction(part, tissue)
+        if fraction < MIN_EXCLUDE_IN_TISSUE:
+            errors.append(f"{name} has {fraction:.0%} of its voxels in tissue; was it drawn in this frame?")
+    if errors:
+        raise InputError("; ".join(errors))
+
+
+def x_coordinate(image: sitk.Image) -> np.ndarray:
+    """Return each voxel's physical x as a zyx array, broadcast along axes x does not depend on."""
+    direction = np.reshape(image.GetDirection(), (3, 3))
+    x: np.ndarray = np.full((1, 1, 1), image.GetOrigin()[0])
+    for axis, size in enumerate(image.GetSize()):
+        step = direction[0, axis] * image.GetSpacing()[axis]
+        if abs(step) > 1e-12:
+            shape = [1, 1, 1]
+            shape[2 - axis] = size
+            x = x + step * np.arange(size).reshape(shape)
+    return x
+
+
+def paint_annotation(
+    brain_ccf: sitk.Image,
+    segments: list[Segment],
+    masks: dict[str, sitk.Image],
+    atlas: CcfAtlas,
+    midline_x: float,
+) -> tuple[sitk.Image, list[dict[str, Any]]]:
+    """Paint each paint segment's structure over the brain's CCF annotation; return it and what each changed.
+
+    A segment on one side of the midline paints that hemisphere, as the label map may also say; a segment spanning
+    both paints each voxel by the side it lies on.
+    """
+    compact = sitk.GetArrayFromImage(brain_ccf)
+    x = x_coordinate(brain_ccf)
+    spacing = brain_ccf.GetSpacing()[0]
+    records = []
+    for segment in segments:
+        if segment.role != "paint":
+            continue
+        (term,) = segment.structures
+        mask = masks[segment.name]
+        side = choose_hemisphere(segment, left_fraction(mask, midline_x))
+        left = x > midline_x if side == "both" else np.array(side == "left")
+        fraction = sitk.Resample(
+            sitk.Cast(mask != 0, sitk.sitkFloat32), brain_ccf, sitk.Transform(), sitk.sitkLinear, 0.0
+        )
+        inside = sitk.GetArrayViewFromImage(fraction) >= 0.5
+        if not inside.any():
+            raise InputError(f"segment {segment.name!r} covers no voxel of the brain's annotation grid")
+        changed = paint(compact, inside, left, atlas, term, spacing_mm=spacing)
+        print(f"segment {segment.name}: painted {term.abbreviation}, {side}", flush=True)
+        records.append(
+            {
+                "segment": segment.name,
+                "structure": term.identifier,
+                "hemisphere": side,
+                "voxels_painted": changed.painted,
+                "voxels_vacated": changed.vacated,
+            }
+        )
+    painted = sitk.GetImageFromArray(compact)
+    painted.CopyInformation(brain_ccf)
+    return painted, records
 
 
 def move_to_ibl_layout(registration: Path, out: Path) -> None:
@@ -308,7 +379,10 @@ def register_fusion(
     if tracing is not None and terminology is None:
         raise InputError("a tracing needs the CCF atlas")
     segments, masks = label_segments(tracing, terminology) if terminology is not None else ([], {})
-    traced = [s for s in segments if not s.exclude]
+    traced = [s for s in segments if s.role == "trace"]
+    painting = [s for s in segments if s.role == "paint"]
+    if painting and not write_annotation:
+        raise InputError("paint segments edit the CCF annotation on the brain, which write_annotation turns off")
     out.mkdir(parents=True, exist_ok=True)
 
     # the template is shipped without a tissue mask; Otsu is what registrations to it used
@@ -332,6 +406,7 @@ def register_fusion(
     masks = {name: to_zarr_frame(mask, frame, zarr_uri, nd_metadata) for name, mask in masks.items()}
     labels: list[LabelTerm] = []
     sides: dict[str, Side] = {}
+    painted_records: list[dict[str, Any]] = []
     if traced:
         assert atlas is not None and template_ccf is not None and tracing is not None
         try:
@@ -346,12 +421,14 @@ def register_fusion(
             )
         except (LookupError, ValueError) as err:
             raise InputError(str(err)) from err
-    excluded = {f"segment {s.name!r}": masks[s.name] for s in segments if s.exclude}
+    excluded = {f"segment {s.name!r}": masks[s.name] for s in segments if s.role == "exclude"}
     if exclude_mask is not None:
         excluded[exclude_mask.name] = sitk.Cast(
             to_zarr_frame(sitk.ReadImage(str(exclude_mask)), frame, zarr_uri, nd_metadata) != 0, sitk.sitkUInt8
         )
-    exclude = excluded_tissue(excluded, out / "exclude", sitk.ReadImage(str(prepared.mask), sitk.sitkUInt8))
+    tissue = sitk.ReadImage(str(prepared.mask), sitk.sitkUInt8)
+    check_in_tissue({f"segment {s.name!r}": masks[s.name] for s in painting}, tissue)
+    exclude = excluded_tissue(excluded, out / "exclude", tissue)
     result = register_to_template(
         prepared,
         template,
@@ -373,6 +450,14 @@ def register_fusion(
         brain_ccf = compact_on(atlas, brain_grid, brain_to_template_args(transforms), ants_path=ants_path)
         sitk.WriteImage(brain_ccf, str(annotation / ANNOTATION_BRAIN), useCompression=True)
         write_color_table(atlas, annotation / COLOR_TABLE)
+        if painting:
+            try:
+                painted, painted_records = paint_annotation(
+                    brain_ccf, segments, masks, atlas, tissue_midline(prepared.mask)
+                )
+            except (LookupError, ValueError) as err:
+                raise InputError(str(err)) from err
+            sitk.WriteImage(painted, str(annotation / ANNOTATION_BRAIN_PAINTED), useCompression=True)
 
     full_record = {
         **(record or {}),
@@ -389,12 +474,13 @@ def register_fusion(
             }
             for s, term in zip(traced, labels, strict=True)
         ],
-        "excluded_segments": [s.name for s in segments if s.exclude],
+        "excluded_segments": [s.name for s in segments if s.role == "exclude"],
+        "painted": painted_records,
         "exclude_mask": None if exclude_mask is None else str(exclude_mask),
         "ccf_terminology": None if terminology is None else terminology.version,
         "syn_update_field_variance": None if config.syn is None else config.syn.update_field_variance,
         "syn_total_field_variance": None if config.syn is None else config.syn.total_field_variance,
-        "label_frame": frame if labels or exclude else None,
+        "label_frame": frame if labels or exclude or painting else None,
         "ccf_annotation": template_ccf is not None and write_annotation,
         "aind_lightsheet_registration": version("aind-lightsheet-registration"),
         "aind_atlas_terminology": version("aind-atlas-terminology"),

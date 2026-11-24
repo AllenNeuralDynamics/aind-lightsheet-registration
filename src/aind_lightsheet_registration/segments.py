@@ -4,8 +4,15 @@ A label map is a CSV with one row per (segment, structure) pair; a segment's row
 make a union. Columns: ``segment`` (a Slicer segment name, or the label value of an
 image without segment metadata), ``structure`` (an acronym, an ``MBA:`` identifier
 or an annotation value, expanded to its whole subtree), and optionally ``weight``
-(a number, blank for the default, or ``exclude``) and ``hemisphere`` (``left``,
-``right``, ``both``, or blank to detect it from the segment).
+and ``hemisphere`` (``left``, ``right``, ``both``, or blank to detect it from the
+segment).
+
+``weight`` sets the segment's role. A number, or blank for the default, makes it a
+label term the registration matches. ``exclude`` keeps every metric off its tissue;
+it takes no structure. ``paint`` leaves the registration alone and overrides the CCF
+annotation on the brain: the segment becomes its one structure, and that structure's
+voxels near the segment but outside it become the nearest other region. Painting is
+for a structure whose shape the template lacks, such as a commissure split in two.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ import SimpleITK as sitk
 from aind_atlas_terminology import Term, Terminology, lateral
 
 Side = Literal["left", "right", "both"]
+Role = Literal["trace", "exclude", "paint"]
 SIDES: tuple[Side, ...] = ("left", "right", "both")
 COLUMNS = {"segment", "structure", "weight", "hemisphere"}
 # fraction of a segment's voxels on one side of the midline that makes it one-sided
@@ -29,13 +37,13 @@ ONE_SIDED = 0.95
 
 @dataclass(frozen=True)
 class Segment:
-    """One segment's role: a label term over ``structures``, or tissue to exclude."""
+    """One segment and its role: a label term over ``structures``, tissue to exclude, or a structure to paint."""
 
     name: str
     structures: tuple[Term, ...] = ()
     weight: float | None = None
     """``None`` takes the run's default label weight."""
-    exclude: bool = False
+    role: Role = "trace"
     hemisphere: Side | None = None
     """``None`` detects the hemisphere from the segment."""
 
@@ -75,7 +83,7 @@ def _segment(name: str, group: list[dict[str, str]], terminology: Terminology) -
     if weight.lower() == "exclude":
         if any(texts) or side:
             raise ValueError(f"segment {name!r} is excluded, so it takes no structure or hemisphere")
-        return Segment(name, exclude=True), []
+        return Segment(name, role="exclude"), []
     if not all(texts):
         raise ValueError(f"segment {name!r} has a row without a structure")
     terms, errors = [], []
@@ -84,6 +92,10 @@ def _segment(name: str, group: list[dict[str, str]], terminology: Terminology) -
             terms.append(structure(terminology, text))
         except LookupError as err:
             errors.append(f"segment {name!r}: {err}")
+    if weight.lower() == "paint":
+        if len(terms) + len(errors) != 1:
+            raise ValueError(f"segment {name!r} paints one structure, not {len(terms) + len(errors)}")
+        return Segment(name, tuple(terms), role="paint", hemisphere=side or None), errors
     number = None
     if weight:
         try:
@@ -91,7 +103,7 @@ def _segment(name: str, group: list[dict[str, str]], terminology: Terminology) -
         except ValueError:
             number = 0.0
         if not number > 0:
-            raise ValueError(f"segment {name!r}: weight {weight!r} is neither positive nor exclude")
+            raise ValueError(f"segment {name!r}: weight {weight!r} is not positive, exclude or paint")
     hemisphere = side if side else None
     return Segment(name, tuple(dict.fromkeys(terms)), number, hemisphere=hemisphere), errors
 
