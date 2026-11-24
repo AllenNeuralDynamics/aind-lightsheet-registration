@@ -123,6 +123,9 @@ def test_a_traced_segment_becomes_a_one_sided_term_and_ccf_lands_on_the_brain(tm
     assert record["asset"] == "synthetic"
     (label,) = record["labels"]
     assert label["hemisphere"] == "left" and label["structures"] == ["MBA:672"]
+    # brain and template are the same shape, so the segment already fits and gets no term
+    assert label["unguided_surface_mm"] <= 0.1 and label["weight"] is None
+    assert not (out / "registration_unguided").exists()
     template_side = sitk.GetArrayFromImage(sitk.ReadImage(str(out / "label" / "CP_template.nii.gz")))
     assert template_side.sum() == (sitk.GetArrayFromImage(sitk.ReadImage(str(atlas.annotation))) == 1).sum()
     for _, name in IBL_NAMES.values():
@@ -178,3 +181,39 @@ def test_a_paint_segment_edits_only_the_painted_annotation(tmp_path):
     edited = sitk.GetArrayFromImage(sitk.ReadImage(str(out / "ccf_annotation" / ANNOTATION_BRAIN_PAINTED)))
     changed = plain != edited
     assert 0 < changed.sum() <= painted["voxels_painted"] + painted["voxels_vacated"]
+
+
+@needs_ants
+def test_misfit_segments_share_the_label_weight_in_a_second_registration(tmp_path):
+    uri, template_path, atlas, grid = _inputs(tmp_path)
+    array = np.zeros(SHAPE_50, np.uint8)
+    core = _ellipsoid(SHAPE_50, [n / 2 for n in SHAPE_50], [n * 0.3 for n in SHAPE_50])
+    array[core] = 1
+    array[core & (np.indices(SHAPE_50)[0] > SHAPE_50[0] / 2)] = 2
+    tracing_image = sitk.GetImageFromArray(array)
+    tracing_image.CopyInformation(grid)
+    sitk.WriteImage(tracing_image, str(tmp_path / "tracing.nii.gz"))
+    # two halves of CP each traced as all of CP fit badly, so both get terms
+    (tmp_path / "map.csv").write_text("segment,structure,weight\n1,CP,3\n2,CP,\n")
+
+    out = tmp_path / "out"
+    record = register_fusion(
+        uri,
+        ND_METADATA,
+        out,
+        template_image=template_path,
+        atlas=atlas,
+        tracing=Tracing(tmp_path / "tracing.nii.gz", label_map=tmp_path / "map.csv", weight=0.4),
+        frame="zarr",
+        config=FAST,
+        orientation_check=False,
+        threads=1,
+        ants_path=ANTS_PATH,
+    )
+
+    weights = [label["weight"] for label in record["labels"]]
+    assert weights == pytest.approx([0.3, 0.1])
+    assert all(label["unguided_surface_mm"] > 0.1 for label in record["labels"])
+    assert (out / "registration_unguided").is_dir()
+    inputs = json.loads((out / "registration" / "inputs.json").read_text())
+    assert [t["weight"] for t in inputs["labels"]] == pytest.approx([0.3, 0.1])

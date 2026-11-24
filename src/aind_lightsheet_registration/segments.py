@@ -7,8 +7,8 @@ or an annotation value, expanded to its whole subtree), and optionally ``weight`
 and ``hemisphere`` (``left``, ``right``, ``both``, or blank to detect it from the
 segment).
 
-``weight`` sets the segment's role. A number, or blank for the default, makes it a
-label term the registration matches. ``exclude`` keeps every metric off its tissue;
+``weight`` sets the segment's role. A number, or blank for 1, makes it a label term
+the registration matches; the numbers split the run's label weight between terms. ``exclude`` keeps every metric off its tissue;
 it takes no structure. ``paint`` leaves the registration alone and overrides the CCF
 annotation on the brain: the segment becomes its one structure, and that structure's
 voxels near the segment but outside it become the nearest other region. Painting is
@@ -42,7 +42,7 @@ class Segment:
     name: str
     structures: tuple[Term, ...] = ()
     weight: float | None = None
-    """``None`` takes the run's default label weight."""
+    """Share of the run's label weight relative to other terms; ``None`` is 1."""
     role: Role = "trace"
     hemisphere: Side | None = None
     """``None`` detects the hemisphere from the segment."""

@@ -13,7 +13,10 @@ annotation, moved onto the template by the template -> CCF registration, and SyN
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Literal
@@ -21,7 +24,7 @@ from typing import Any, Literal
 import numpy as np
 import SimpleITK as sitk
 from aind_atlas_terminology import Terminology
-from aind_registration_utils.ants_cli import RegistrationConfig
+from aind_registration_utils.ants_cli import RegistrationConfig, SynRegistrationResult
 
 from aind_lightsheet_registration.ccf import (
     ANNOTATION_BRAIN,
@@ -62,6 +65,10 @@ from aind_lightsheet_registration.segments import (
 )
 
 Frame = Literal["pipeline", "zarr"]
+# a traced segment whose surface lies this close to its structure's after an unguided registration agrees
+AGREE_MM = 0.1
+# quantile of the surface distances compared with it
+AGREE_QUANTILE = 0.9
 # as write_label_terms requires of label terms; a bleed lies in tissue
 MIN_EXCLUDE_IN_TISSUE = 0.5
 # IBL preprocessing finds the brain -> template transforms by these names
@@ -89,13 +96,19 @@ class Tracing:
     structures : tuple of str
         Without a label map, the structures the whole image traces: acronyms, MBA ids or annotation values.
     weight : float
-        Weight of each label term beside the image metric's 1, unless the map sets one.
+        The label terms' weight together, beside the image metric's 1: ANTs scales each metric's gradient to unit
+        length before weighting, so the terms take ``weight / (1 + weight)`` of every SyN update however close
+        they already fit. A label map's weights split it between segments.
+    agree_mm : float
+        A segment whose surface lies within this of its structure's after an unguided registration gets no term;
+        0 gives every segment one.
     """
 
     image: Path
     label_map: Path | None = None
     structures: tuple[str, ...] = ()
     weight: float = 0.3
+    agree_mm: float = AGREE_MM
 
 
 def label_segments(tracing: Tracing | None, terminology: Terminology) -> tuple[list[Segment], dict[str, sitk.Image]]:
@@ -157,9 +170,10 @@ def label_terms(
     atlas: CcfAtlas,
     template_ccf: sitk.Image,
     midline_x: float,
-    default_weight: float,
 ) -> tuple[list[LabelTerm], dict[str, Side]]:
     """Write both sides of each traced segment's term into ``out``; return the terms and each one's hemisphere.
+
+    Each term's weight is its segment's relative weight; :func:`share_weight` turns them into ANTs weights.
 
     ``masks`` are in the Zarr frame. A segment lying on one side of the brain's midline traces one hemisphere, so
     its template side keeps only that one.
@@ -183,10 +197,65 @@ def label_terms(
         structure_image.CopyInformation(template_ccf)
         template_path = out / f"{segment.slug}_template.nii.gz"
         sitk.WriteImage(structure_image, str(template_path), useCompression=True)
-        weight = segment.weight if segment.weight is not None else default_weight
-        terms.append(LabelTerm(segment.slug, template_path, brain_side, weight=weight))
+        terms.append(LabelTerm(segment.slug, template_path, brain_side, weight=segment.weight or 1.0))
         sides[segment.name] = side
     return terms, sides
+
+
+@dataclass(frozen=True)
+class Agreement:
+    """How closely a traced segment fits its structure through a registration.
+
+    Attributes
+    ----------
+    surface_mm : float
+        The :data:`AGREE_QUANTILE` quantile of the distances from each one's surface to the other's.
+    dice : float
+        Overlap of the two on the template's annotation grid.
+    """
+
+    surface_mm: float
+    dice: float
+
+
+def measure_agreement(term: LabelTerm, result: SynRegistrationResult, *, ants_path: Path | None = None) -> Agreement:
+    """Move a term's brain side onto its template side through ``result`` and compare their surfaces."""
+    exe = str(ants_path / "antsApplyTransforms") if ants_path else "antsApplyTransforms"
+    with tempfile.TemporaryDirectory() as tmp:
+        moved = Path(tmp) / "brain_side_on_template.nii.gz"
+        args = [exe, "-d", "3", "-i", str(term.brain), "-r", str(term.template), "-o", str(moved), "-n", "Linear"]
+        # the template is fixed, so the forward chain resamples the brain onto it
+        subprocess.run([*args, "-t", str(result.warp), "-t", str(result.affine)], check=True)
+        brain = sitk.ReadImage(str(moved), sitk.sitkFloat32) >= 0.5
+    template = sitk.ReadImage(str(term.template), sitk.sitkUInt8) != 0
+    both = sitk.GetArrayFromImage(brain | template)
+    window = [(int(h.min()), int(h.max())) for h in np.nonzero(both)]
+    if not window:
+        return Agreement(surface_mm=float("inf"), dice=0.0)
+    pad = 8
+    start = [max(lo - pad, 0) for lo, _ in window[::-1]]
+    stop = [min(hi + pad + 1, n) for (_, hi), n in zip(window[::-1], template.GetSize(), strict=True)]
+    size = [b - a for a, b in zip(start, stop, strict=True)]
+    brain, template = (sitk.RegionOfInterest(m, size, start) for m in (brain, template))
+    a, b = (sitk.GetArrayFromImage(m).astype(bool) for m in (brain, template))
+    if not a.any():
+        return Agreement(surface_mm=float("inf"), dice=0.0)
+    distances = []
+    for mask, other in ((brain, template), (template, brain)):
+        surface = sitk.GetArrayFromImage(sitk.LabelContour(sitk.Cast(mask, sitk.sitkUInt8))) != 0
+        to_other = sitk.SignedMaurerDistanceMap(
+            other, insideIsPositive=False, squaredDistance=False, useImageSpacing=True
+        )
+        distances.append(np.abs(sitk.GetArrayViewFromImage(to_other)[surface]))
+    surface_mm = float(np.quantile(np.concatenate(distances), AGREE_QUANTILE))
+    dice = float(2 * (a & b).sum() / (a.sum() + b.sum()))
+    return Agreement(surface_mm=surface_mm, dice=dice)
+
+
+def share_weight(terms: list[LabelTerm], weight: float) -> list[LabelTerm]:
+    """Split ``weight`` between terms in proportion to their relative weights, so more terms take no more share."""
+    total = sum(t.weight for t in terms)
+    return [replace(t, weight=weight * t.weight / total) for t in terms]
 
 
 def excluded_tissue(named: dict[str, sitk.Image], out: Path, tissue: sitk.Image) -> Path | None:
@@ -417,7 +486,6 @@ def register_fusion(
                 atlas=atlas,
                 template_ccf=template_ccf,
                 midline_x=tissue_midline(prepared.mask),
-                default_weight=tracing.weight,
             )
         except (LookupError, ValueError) as err:
             raise InputError(str(err)) from err
@@ -429,17 +497,35 @@ def register_fusion(
     tissue = sitk.ReadImage(str(prepared.mask), sitk.sitkUInt8)
     check_in_tissue({f"segment {s.name!r}": masks[s.name] for s in painting}, tissue)
     exclude = excluded_tissue(excluded, out / "exclude", tissue)
-    result = register_to_template(
-        prepared,
-        template,
-        out / "registration",
-        config=config,
-        labels=labels,
-        exclude=exclude,
-        orientation_check=orientation_check,
-        threads=threads,
-        ants_path=ants_path,
-    )
+
+    def register(terms: list[LabelTerm], check: bool) -> SynRegistrationResult:
+        return register_to_template(
+            prepared,
+            template,
+            out / "registration",
+            config=config,
+            labels=terms,
+            exclude=exclude,
+            orientation_check=check,
+            threads=threads,
+            ants_path=ants_path,
+        )
+
+    # a term on a segment the image metric already fits would only push noise, so terms go to the misfit ones
+    result = register([], orientation_check)
+    durations = [result.duration_seconds]
+    agreement = {term.name: measure_agreement(term, result, ants_path=ants_path) for term in labels}
+    misfit = {name for name, fit in agreement.items() if tracing is None or fit.surface_mm > tracing.agree_mm}
+    for segment, term in zip(traced, labels, strict=True):
+        fit = agreement[term.name]
+        verdict = "misfit, term added" if term.name in misfit else "agrees, no term"
+        print(f"segment {segment.name}: surface {fit.surface_mm:.2f} mm, Dice {fit.dice:.2f}, {verdict}", flush=True)
+    kept = share_weight([t for t in labels if t.name in misfit], tracing.weight) if tracing else []
+    if kept:
+        shutil.move(out / "registration", out / "registration_unguided")
+        result = register(kept, False)  # the unguided registration checked the axes
+        durations.append(result.duration_seconds)
+    weights = {t.name: t.weight for t in kept}
     transforms = out / transforms_name
     move_to_ibl_layout(out / "registration", transforms)
     if atlas is not None and template_ccf is not None and write_annotation:
@@ -465,12 +551,15 @@ def register_fusion(
         "template_normalization": template_normalization,
         "label_mask": None if tracing is None else str(tracing.image),
         "label_map": None if tracing is None or tracing.label_map is None else str(tracing.label_map),
+        "label_weight": None if tracing is None else tracing.weight,
         "labels": [
             {
                 "segment": s.name,
                 "structures": [t.identifier for t in s.structures],
-                "weight": term.weight,
                 "hemisphere": sides[s.name],
+                "unguided_surface_mm": _finite(agreement[term.name].surface_mm),
+                "unguided_dice": round(agreement[term.name].dice, 3),
+                "weight": weights.get(term.name),
             }
             for s, term in zip(traced, labels, strict=True)
         ],
@@ -480,11 +569,15 @@ def register_fusion(
         "ccf_terminology": None if terminology is None else terminology.version,
         "syn_update_field_variance": None if config.syn is None else config.syn.update_field_variance,
         "syn_total_field_variance": None if config.syn is None else config.syn.total_field_variance,
-        "label_frame": frame if labels or exclude or painting else None,
+        "label_frame": frame if traced or exclude or painting else None,
         "ccf_annotation": template_ccf is not None and write_annotation,
         "aind_lightsheet_registration": version("aind-lightsheet-registration"),
         "aind_atlas_terminology": version("aind-atlas-terminology"),
-        "duration_minutes": round(result.duration_seconds / 60, 1),
+        "duration_minutes": round(sum(durations) / 60, 1),
     }
     (out / "run.json").write_text(json.dumps(full_record, indent=2) + "\n")
     return full_record
+
+
+def _finite(value: float) -> float | None:
+    return round(value, 3) if np.isfinite(value) else None

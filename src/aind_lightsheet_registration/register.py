@@ -116,7 +116,8 @@ class LabelTerm:
     brain : Path
         Mask in the brain's physical frame, on any grid; resampled onto the working grid.
     weight : float
-        Weight beside the image metric's 1.
+        ANTs weight beside the image metric's 1. ANTs scales each metric's gradient to unit length before weighting,
+        so the terms take ``sum(weights) / (1 + sum(weights))`` of every SyN update however well they already fit.
     scale_mm : float
         Saturation distance of :func:`~aind_lightsheet_registration.prepare.signed_distance_map`.
     """

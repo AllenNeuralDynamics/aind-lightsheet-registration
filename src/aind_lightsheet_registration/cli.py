@@ -378,6 +378,9 @@ class RegisterFusion:
     label_ids: tuple[str, ...] = ()
     """Without a label map, the structures the whole mask traces."""
     label_weight: float = 0.3
+    """The label terms' weight together beside the image metric's 1; they take ``w / (1 + w)`` of each update."""
+    label_agree_mm: float = 0.1
+    """A segment this close to its structure after an unguided registration gets no term; 0 gives every one a term."""
     exclude_mask: Path | None = None
     frame: Literal["pipeline", "zarr"] = "pipeline"
     """Frame the label and exclude masks were drawn in."""
@@ -399,7 +402,7 @@ class RegisterFusion:
             atlas = CcfAtlas(self.ccf_annotation, self.template_to_ccf, load(self.ccf_terminology))
         tracing = None
         if self.label_mask is not None:
-            tracing = Tracing(self.label_mask, self.label_map, self.label_ids, self.label_weight)
+            tracing = Tracing(self.label_mask, self.label_map, self.label_ids, self.label_weight, self.label_agree_mm)
         record = register_fusion(
             self.zarr_uri,
             json.loads(self.nd_metadata.read_text()),
