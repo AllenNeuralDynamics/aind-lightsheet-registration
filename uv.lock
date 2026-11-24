@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -37,10 +37,20 @@ wheels = [
 ]
 
 [[package]]
+name = "aind-atlas-terminology"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/02/88/e8a4f7a893be866ca3d2c97d5921de88a0b1605a48243776d22dcf952c42/aind_atlas_terminology-0.2.0.tar.gz", hash = "sha256:e78d2fc515b7bc5aab8f3304135d48a27ab8998524d77cf62a210f6008c3c27e", size = 386150, upload-time = "2026-11-18T01:13:10.37Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/93/ca/aba000ecd13f8bd51f43ca35cad52313dc72fe00cf9951b39b5409c8512f/aind_atlas_terminology-0.2.0-py3-none-any.whl", hash = "sha256:da997acc50eb3f7f35c5dbe4b097e8d63f1321dd287fa8526c609acdb9bfb091", size = 314726, upload-time = "2026-11-18T01:13:08.93Z" },
+]
+
+[[package]]
 name = "aind-lightsheet-registration"
 version = "0.8.0"
 source = { editable = "." }
 dependencies = [
+    { name = "aind-atlas-terminology" },
     { name = "aind-registration-utils" },
     { name = "aind-zarr-utils" },
     { name = "fsspec" },
@@ -94,6 +104,7 @@ types = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aind-atlas-terminology", specifier = ">=0.2" },
     { name = "aind-registration-utils", specifier = ">=0.5" },
     { name = "aind-zarr-utils", specifier = ">=0.21" },
     { name = "fsspec", specifier = ">=2024.6" },

@@ -1,0 +1,404 @@
+"""Register a stitched fusion to a template, guided or constrained by traced segments, and place CCF on the brain.
+
+Results go under one directory: ``prepared/`` (the brain at the working resolution), ``registration/`` (ANTs's
+inputs, warped images and log), ``<transforms_name>/`` (the transforms and their sidecar, under the names IBL ephys
+alignment preprocessing reads), ``label/`` (both sides of each label term), ``exclude/``, ``ccf_annotation/`` (CCF
+structures on the template and the brain) and ``run.json``.
+
+A tracing's segments each trace CCF structures in the brain; :mod:`~aind_lightsheet_registration.segments` reads the
+label map naming them. A segment's template side is the union of its structures' subtrees in the lateralized CCF
+annotation, moved onto the template by the template -> CCF registration, and SyN matches the two sides.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from importlib.metadata import version
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import SimpleITK as sitk
+from aind_atlas_terminology import Terminology
+from aind_registration_utils.ants_cli import RegistrationConfig
+
+from aind_lightsheet_registration.ccf import (
+    ANNOTATION_BRAIN,
+    ANNOTATION_TEMPLATE,
+    COLOR_TABLE,
+    CcfAtlas,
+    check_hemispheres,
+    compact_on,
+    grid_like,
+    mean_x,
+    signed_ids,
+    write_color_table,
+)
+from aind_lightsheet_registration.frames import move_image, pipeline_to_zarr_transform
+from aind_lightsheet_registration.prepare import Normalization, brain_mask
+from aind_lightsheet_registration.register import (
+    SIDECAR_NAME,
+    WORKING_SPACING_MM,
+    LabelTerm,
+    Template,
+    prepare_brain,
+    register_to_template,
+    registration_config,
+)
+from aind_lightsheet_registration.segments import (
+    Segment,
+    Side,
+    choose_hemisphere,
+    left_fraction,
+    match_segments,
+    read_label_map,
+    segment_masks,
+    structure,
+    template_side,
+    tissue_fraction,
+)
+
+Frame = Literal["pipeline", "zarr"]
+# as write_label_terms requires of label terms; a bleed lies in tissue
+MIN_EXCLUDE_IN_TISSUE = 0.5
+# IBL preprocessing finds the brain -> template transforms by these names
+IBL_NAMES = {
+    "affine": ("reg_0GenericAffine.mat", "ls_to_template_SyN_0GenericAffine.mat"),
+    "warp": ("reg_1Warp.nii.gz", "ls_to_template_SyN_1Warp.nii.gz"),
+    "inverse_warp": ("reg_1InverseWarp.nii.gz", "ls_to_template_SyN_1InverseWarp.nii.gz"),
+}
+
+
+class InputError(ValueError):
+    """The run's inputs contradict each other or the data; raised before preparing the brain where it can be."""
+
+
+@dataclass(frozen=True)
+class Tracing:
+    """A label image of segments traced in the brain, and the structures they trace.
+
+    Attributes
+    ----------
+    image : Path
+        A Slicer ``.seg.nrrd`` or any label volume.
+    label_map : Path or None
+        CSV naming each segment's structures and role; see :mod:`~aind_lightsheet_registration.segments`.
+    structures : tuple of str
+        Without a label map, the structures the whole image traces: acronyms, MBA ids or annotation values.
+    weight : float
+        Weight of each label term beside the image metric's 1, unless the map sets one.
+    """
+
+    image: Path
+    label_map: Path | None = None
+    structures: tuple[str, ...] = ()
+    weight: float = 0.3
+
+
+def label_segments(tracing: Tracing | None, terminology: Terminology) -> tuple[list[Segment], dict[str, sitk.Image]]:
+    """Read a tracing's segments and their masks, checking the map against the image.
+
+    Raises
+    ------
+    InputError
+        If the map and image disagree, a structure does not resolve, or neither a map nor structures are given.
+    """
+    if tracing is None:
+        return [], {}
+    if tracing.label_map is not None and tracing.structures:
+        raise InputError("give a label map or structures, not both")
+    image = sitk.ReadImage(str(tracing.image))
+    try:
+        if tracing.label_map is not None:
+            segments = read_label_map(tracing.label_map, terminology)
+            masks = segment_masks(image)
+            match_segments(segments, masks)
+            return segments, masks
+        if not tracing.structures:
+            raise InputError("a tracing needs a label map or structures")
+        terms = tuple(structure(terminology, t) for t in tracing.structures)
+    except (LookupError, ValueError) as err:
+        raise InputError(str(err)) from err
+    name = "+".join(t.abbreviation for t in terms)
+    single = image if image.GetNumberOfComponentsPerPixel() == 1 else segment_any(image)
+    return [Segment(name, terms)], {name: sitk.Cast(single != 0, sitk.sitkUInt8)}
+
+
+def segment_any(image: sitk.Image) -> sitk.Image:
+    """Return where any layer of a multi-layer label image is nonzero."""
+    layers = [sitk.VectorIndexSelectionCast(image, i) != 0 for i in range(image.GetNumberOfComponentsPerPixel())]
+    union: sitk.Image = layers[0]
+    for layer in layers[1:]:
+        union = union | layer
+    return union
+
+
+def to_zarr_frame(image: sitk.Image, frame: Frame, zarr_uri: str, nd_metadata: dict[str, Any]) -> sitk.Image:
+    """Move an image drawn in ``frame`` into the Zarr frame."""
+    if frame == "zarr":
+        return image
+    return move_image(image, pipeline_to_zarr_transform(zarr_uri, nd_metadata, nd_metadata["processing"]))
+
+
+def tissue_midline(mask_path: Path) -> float:
+    """Return the physical x of a tissue mask's centroid, the brain's left-right midline."""
+    mask = sitk.ReadImage(str(mask_path))
+    return mean_x(mask, sitk.GetArrayViewFromImage(mask) != 0)
+
+
+def label_terms(
+    segments: list[Segment],
+    masks: dict[str, sitk.Image],
+    out: Path,
+    *,
+    atlas: CcfAtlas,
+    template_ccf: sitk.Image,
+    midline_x: float,
+    default_weight: float,
+) -> tuple[list[LabelTerm], dict[str, Side]]:
+    """Write both sides of each traced segment's term into ``out``; return the terms and each one's hemisphere.
+
+    ``masks`` are in the Zarr frame. A segment lying on one side of the brain's midline traces one hemisphere, so
+    its template side keeps only that one.
+    """
+    out.mkdir(parents=True, exist_ok=True)
+    signed_image = signed_ids(template_ccf, atlas.values)
+    check_hemispheres(signed_image)
+    signed = sitk.GetArrayFromImage(signed_image)
+    terms, sides = [], {}
+    for segment in segments:
+        if segment.exclude:
+            continue
+        mask = masks[segment.name]
+        side = choose_hemisphere(segment, left_fraction(mask, midline_x))
+        inside = template_side(signed, atlas.terminology, segment, side)
+        structures = ", ".join(t.abbreviation for t in segment.structures)
+        print(f"segment {segment.name}: {structures}, {side}", flush=True)
+        brain_side = out / f"{segment.slug}_brain_zarr_frame.nii.gz"
+        sitk.WriteImage(mask, str(brain_side), useCompression=True)
+        structure_image = sitk.GetImageFromArray(inside.astype(np.uint8))
+        structure_image.CopyInformation(template_ccf)
+        template_path = out / f"{segment.slug}_template.nii.gz"
+        sitk.WriteImage(structure_image, str(template_path), useCompression=True)
+        weight = segment.weight if segment.weight is not None else default_weight
+        terms.append(LabelTerm(segment.slug, template_path, brain_side, weight=weight))
+        sides[segment.name] = side
+    return terms, sides
+
+
+def excluded_tissue(named: dict[str, sitk.Image], out: Path, tissue: sitk.Image) -> Path | None:
+    """Write the union of masks of tissue no metric may sample, in the Zarr frame; ``None`` if there are none.
+
+    Each mask must lie mostly in tissue: one in the wrong frame would otherwise exclude nothing, or the wrong place,
+    without failing.
+
+    Raises
+    ------
+    InputError
+        Naming every mask mostly outside tissue.
+    """
+    if not named:
+        return None
+    errors = []
+    for name, part in named.items():
+        fraction = tissue_fraction(part, tissue)
+        if fraction < MIN_EXCLUDE_IN_TISSUE:
+            errors.append(f"exclude {name} has {fraction:.0%} of its voxels in tissue; was it drawn in this frame?")
+    if errors:
+        raise InputError("; ".join(errors))
+    parts = list(named.values())
+    union = parts[0]
+    for part in parts[1:]:
+        # masks from different files may sit on different grids
+        union = union | sitk.Resample(part, union, sitk.Transform(), sitk.sitkNearestNeighbor)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "exclude_zarr_frame.nii.gz"
+    sitk.WriteImage(union, str(path), useCompression=True)
+    return path
+
+
+def move_to_ibl_layout(registration: Path, out: Path) -> None:
+    """Move the transforms and their sidecar into ``out`` under IBL's names."""
+    out.mkdir(parents=True, exist_ok=True)
+    sidecar = json.loads((registration / SIDECAR_NAME).read_text())
+    for stage, (old, new) in IBL_NAMES.items():
+        if sidecar["transform"][stage] != old:
+            raise ValueError(f"{SIDECAR_NAME} names {sidecar['transform'][stage]}")
+        (registration / old).rename(out / new)
+        sidecar["transform"][stage] = new
+    (out / SIDECAR_NAME).write_text(json.dumps(sidecar))
+    (registration / SIDECAR_NAME).unlink()
+
+
+def brain_to_template_args(transforms: Path) -> list[str]:
+    """Return the ``-t`` arguments mapping brain points to template points; the template is fixed, so inverted."""
+    return [f"[{transforms / IBL_NAMES['affine'][1]},1]", str(transforms / IBL_NAMES["inverse_warp"][1])]
+
+
+def register_fusion(
+    zarr_uri: str,
+    nd_metadata: dict[str, Any],
+    out: Path,
+    *,
+    template_image: Path,
+    template_normalization: Normalization = "percentile",
+    atlas: CcfAtlas | None = None,
+    tracing: Tracing | None = None,
+    exclude_mask: Path | None = None,
+    frame: Frame = "pipeline",
+    config: RegistrationConfig | None = None,
+    write_annotation: bool = True,
+    orientation_check: bool = True,
+    transforms_name: str = "ccf",
+    threads: int | None = None,
+    ants_path: Path | None = None,
+    record: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Prepare a fused channel, register it to a template, and write CCF on the brain.
+
+    Parameters
+    ----------
+    zarr_uri : str
+        Path or URI of the fused OME-Zarr channel.
+    nd_metadata : dict
+        Asset metadata holding ``acquisition`` and, for pipeline-frame masks, ``processing``.
+    out : Path
+        Directory for every output; created if missing.
+    template_image : Path
+        Template at :data:`~aind_lightsheet_registration.register.WORKING_SPACING_MM`; its tissue mask is Otsu's.
+    template_normalization : {"iqr", "percentile"}
+        The template's intensity convention.
+    atlas : CcfAtlas or None
+        CCF annotation and template -> CCF registration; needed by a traced segment and the CCF annotation output.
+    tracing : Tracing or None
+        Segments traced in the brain.
+    exclude_mask : Path or None
+        Mask of tissue no metric may sample, e.g. a bleed.
+    frame : {"pipeline", "zarr"}
+        Frame ``tracing`` and ``exclude_mask`` were drawn in: the pipeline's prep_n4bias, or this package's.
+    config : RegistrationConfig or None
+        ANTs settings; ``None`` uses :func:`~aind_lightsheet_registration.register.registration_config`.
+    write_annotation : bool
+        Write ``ccf_annotation/``: CCF on the template and on the brain, with a 3D Slicer color table.
+    orientation_check : bool
+        Refuse a brain that fits the template far better under another axis rotation of its directions.
+    transforms_name : str
+        Directory under ``out`` for the transforms, e.g. ``ccf_<channel>`` as IBL expects.
+    threads : int or None
+        ITK and dask thread count; ``None`` leaves the defaults.
+    ants_path : Path or None
+        Directory holding the ANTs binaries.
+    record : dict or None
+        Merged into ``run.json``.
+
+    Returns
+    -------
+    dict
+        What ``run.json`` holds.
+
+    Raises
+    ------
+    InputError
+        If the inputs contradict each other or the data, before the brain is prepared where possible.
+    """
+    if config is None:
+        config = registration_config()
+    terminology = atlas.terminology if atlas is not None else None
+    if tracing is not None and terminology is None:
+        raise InputError("a tracing needs the CCF atlas")
+    segments, masks = label_segments(tracing, terminology) if terminology is not None else ([], {})
+    traced = [s for s in segments if not s.exclude]
+    out.mkdir(parents=True, exist_ok=True)
+
+    # the template is shipped without a tissue mask; Otsu is what registrations to it used
+    template_mask = out / "template_mask.nii.gz"
+    sitk.WriteImage(
+        brain_mask(sitk.ReadImage(str(template_image), sitk.sitkFloat32), method="otsu"), str(template_mask)
+    )
+    template = Template(template_image, template_mask, normalization=template_normalization)
+    compute = {"num_workers": threads} if threads else None
+    prepared = prepare_brain(
+        zarr_uri,
+        nd_metadata,
+        out / "prepared",
+        target_spacing_mm=WORKING_SPACING_MM,
+        normalization=template_normalization,
+        compute_kwargs=compute,
+    )
+    template_ccf = None
+    if atlas is not None and (traced or write_annotation):
+        template_ccf = compact_on(atlas, grid_like(template_image, atlas.spacing_mm), ants_path=ants_path)
+    masks = {name: to_zarr_frame(mask, frame, zarr_uri, nd_metadata) for name, mask in masks.items()}
+    labels: list[LabelTerm] = []
+    sides: dict[str, Side] = {}
+    if traced:
+        assert atlas is not None and template_ccf is not None and tracing is not None
+        try:
+            labels, sides = label_terms(
+                segments,
+                masks,
+                out / "label",
+                atlas=atlas,
+                template_ccf=template_ccf,
+                midline_x=tissue_midline(prepared.mask),
+                default_weight=tracing.weight,
+            )
+        except (LookupError, ValueError) as err:
+            raise InputError(str(err)) from err
+    excluded = {f"segment {s.name!r}": masks[s.name] for s in segments if s.exclude}
+    if exclude_mask is not None:
+        excluded[exclude_mask.name] = sitk.Cast(
+            to_zarr_frame(sitk.ReadImage(str(exclude_mask)), frame, zarr_uri, nd_metadata) != 0, sitk.sitkUInt8
+        )
+    exclude = excluded_tissue(excluded, out / "exclude", sitk.ReadImage(str(prepared.mask), sitk.sitkUInt8))
+    result = register_to_template(
+        prepared,
+        template,
+        out / "registration",
+        config=config,
+        labels=labels,
+        exclude=exclude,
+        orientation_check=orientation_check,
+        threads=threads,
+        ants_path=ants_path,
+    )
+    transforms = out / transforms_name
+    move_to_ibl_layout(out / "registration", transforms)
+    if atlas is not None and template_ccf is not None and write_annotation:
+        annotation = out / "ccf_annotation"
+        annotation.mkdir(parents=True, exist_ok=True)
+        sitk.WriteImage(template_ccf, str(annotation / ANNOTATION_TEMPLATE), useCompression=True)
+        brain_grid = grid_like(prepared.corrected, atlas.spacing_mm)
+        brain_ccf = compact_on(atlas, brain_grid, brain_to_template_args(transforms), ants_path=ants_path)
+        sitk.WriteImage(brain_ccf, str(annotation / ANNOTATION_BRAIN), useCompression=True)
+        write_color_table(atlas, annotation / COLOR_TABLE)
+
+    full_record = {
+        **(record or {}),
+        "template": str(template_image),
+        "template_normalization": template_normalization,
+        "label_mask": None if tracing is None else str(tracing.image),
+        "label_map": None if tracing is None or tracing.label_map is None else str(tracing.label_map),
+        "labels": [
+            {
+                "segment": s.name,
+                "structures": [t.identifier for t in s.structures],
+                "weight": term.weight,
+                "hemisphere": sides[s.name],
+            }
+            for s, term in zip(traced, labels, strict=True)
+        ],
+        "excluded_segments": [s.name for s in segments if s.exclude],
+        "exclude_mask": None if exclude_mask is None else str(exclude_mask),
+        "ccf_terminology": None if terminology is None else terminology.version,
+        "syn_update_field_variance": None if config.syn is None else config.syn.update_field_variance,
+        "syn_total_field_variance": None if config.syn is None else config.syn.total_field_variance,
+        "label_frame": frame if labels or exclude else None,
+        "ccf_annotation": template_ccf is not None and write_annotation,
+        "aind_lightsheet_registration": version("aind-lightsheet-registration"),
+        "aind_atlas_terminology": version("aind-atlas-terminology"),
+        "duration_minutes": round(result.duration_seconds / 60, 1),
+    }
+    (out / "run.json").write_text(json.dumps(full_record, indent=2) + "\n")
+    return full_record

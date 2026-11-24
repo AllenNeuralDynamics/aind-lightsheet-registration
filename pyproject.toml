@@ -16,6 +16,7 @@ readme = "README.md"
 version = "0.8.0"
 
 dependencies = [
+    "aind-atlas-terminology>=0.2",
     "aind-registration-utils>=0.5",
     "aind-zarr-utils>=0.21",
     "fsspec>=2024.6",

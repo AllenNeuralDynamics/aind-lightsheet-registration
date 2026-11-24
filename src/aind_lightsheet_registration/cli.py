@@ -19,6 +19,7 @@ from aind_lightsheet_registration.annotations import (
     neuroglancer_points_in_brain,
     write_mapped_csv,
 )
+from aind_lightsheet_registration.ccf import CcfAtlas
 from aind_lightsheet_registration.destripe import destripe_stack
 from aind_lightsheet_registration.focus import estimate_focus_ramp, plane_depths_um, ramp_depths_um
 from aind_lightsheet_registration.frames import move_image, pipeline_to_zarr_transform
@@ -45,6 +46,7 @@ from aind_lightsheet_registration.stitch import (
     solve_residuals,
 )
 from aind_lightsheet_registration.tiles import TILE_LIST_NAME, TILE_SETTINGS_NAME, Tile, TileSet, fetch_tiles
+from aind_lightsheet_registration.workflow import Tracing, register_fusion
 
 DESTRIPED = "destriped"
 # the SmartSPIM pipeline's A->P blending: the earlier row's weight across the overlap, measured by fitting its fusion
@@ -350,6 +352,73 @@ class Register:
 
 
 @dataclass
+class RegisterFusion:
+    """Prepare a stitched fusion, register it to a template with any traced segments, and place CCF on the brain.
+
+    Writes what the registration capsule does; see :func:`~aind_lightsheet_registration.workflow.register_fusion`.
+    """
+
+    zarr_uri: str
+    """The fused channel, e.g. s3://aind-open-data/<asset>/image_tile_fusing/OMEZarr/Ex_639_Em_667.zarr."""
+    nd_metadata: Path
+    """JSON holding the asset's ``acquisition`` and ``processing``, e.g. its ``metadata.nd.json``."""
+    out_dir: Path
+    template: Path
+    """Template at 50 µm."""
+    template_normalization: Normalization = "percentile"
+    ccf_annotation: Path | None = None
+    """Compacted lateralized CCF annotation beside its ``_unique_vals.npz``; needed by a tracing and annotation."""
+    template_to_ccf: Path | None = None
+    """Directory holding the template -> CCF ``syn_*`` transforms."""
+    ccf_terminology: str = "2017"
+    label_mask: Path | None = None
+    """Segments traced in the brain: a Slicer ``.seg.nrrd`` or any label volume."""
+    label_map: Path | None = None
+    """CSV naming each segment's structures and role."""
+    label_ids: tuple[str, ...] = ()
+    """Without a label map, the structures the whole mask traces."""
+    label_weight: float = 0.3
+    exclude_mask: Path | None = None
+    frame: Literal["pipeline", "zarr"] = "pipeline"
+    """Frame the label and exclude masks were drawn in."""
+    write_annotation: bool = True
+    transforms_name: str = "ccf"
+    threads: int | None = None
+    ants_path: Path | None = None
+
+    def run(self) -> None:
+        """Run the step."""
+        import fsspec.config
+        from aind_atlas_terminology import load
+
+        fsspec.config.conf.setdefault("s3", {}).setdefault("anon", True)
+        atlas = None
+        if self.ccf_annotation is not None:
+            if self.template_to_ccf is None:
+                raise ValueError("ccf_annotation needs template_to_ccf")
+            atlas = CcfAtlas(self.ccf_annotation, self.template_to_ccf, load(self.ccf_terminology))
+        tracing = None
+        if self.label_mask is not None:
+            tracing = Tracing(self.label_mask, self.label_map, self.label_ids, self.label_weight)
+        record = register_fusion(
+            self.zarr_uri,
+            json.loads(self.nd_metadata.read_text()),
+            self.out_dir,
+            template_image=self.template,
+            template_normalization=self.template_normalization,
+            atlas=atlas,
+            tracing=tracing,
+            exclude_mask=self.exclude_mask,
+            frame=self.frame,
+            write_annotation=self.write_annotation and atlas is not None,
+            transforms_name=self.transforms_name,
+            threads=self.threads,
+            ants_path=self.ants_path,
+        )
+        print(f"{self.out_dir}: registered in {record['duration_minutes']} min")
+
+
+@dataclass
 class MapAnnotations:
     """Map Neuroglancer point annotations on a fused asset to CCF, writing a CSV with each point's structure."""
 
@@ -421,6 +490,7 @@ Command = (
     | Annotated[Correct, tyro.conf.subcommand("correct")]
     | Annotated[CalibrateSeams, tyro.conf.subcommand("calibrate-seams")]
     | Annotated[Register, tyro.conf.subcommand("register")]
+    | Annotated[RegisterFusion, tyro.conf.subcommand("register-fusion")]
     | Annotated[MapAnnotations, tyro.conf.subcommand("map-annotations")]
     | Annotated[PipelineToZarr, tyro.conf.subcommand("pipeline-to-zarr")]
 )
