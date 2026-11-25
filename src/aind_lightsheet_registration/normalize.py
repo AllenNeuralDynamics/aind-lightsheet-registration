@@ -30,6 +30,8 @@ INVERSE_WARP = "normalization_InverseWarp.nii.gz"
 JACOBIAN = "normalization_jacobian.nii.gz"
 # Jacobian below which brain tissue counts as collapsed into a sliver of the normalized brain
 COLLAPSED_JACOBIAN = 0.1
+# Farthest a target voxel may lie from its source and still be fitted; farther, the trace is missing there
+TRIM_MM = 0.1
 
 
 class NormalizationError(ValueError):
@@ -101,12 +103,27 @@ def crop(images: Sequence[sitk.Image], margin_mm: float) -> tuple[list[int], lis
     return start, [b - a for a, b in zip(start, stop, strict=True)]
 
 
+def trim_target(source: sitk.Image, target: sitk.Image, reach_mm: float = TRIM_MM) -> sitk.Image:
+    """Return ``target`` without its voxels farther than ``reach_mm`` from ``source``.
+
+    Target with no source within reach is where the trace misses part of the structure. Fitting it would have ``N``
+    crush that target onto source other target already covers, distorting the brain where the trace says nothing;
+    trimmed, it stays where the unguided registration put it. Target that survives outside the source must still be
+    squeezed onto the source's wall, so the reach suits a structure that grew, not one that shrank.
+    """
+    outside = sitk.SignedMaurerDistanceMap(
+        sitk.Cast(source != 0, sitk.sitkUInt8), insideIsPositive=False, squaredDistance=False, useImageSpacing=True
+    )
+    return sitk.Cast((target != 0) & (outside <= reach_mm), sitk.sitkUInt8)
+
+
 def fit_normalization(
     pairs: Sequence[tuple[sitk.Image, sitk.Image]],
     out: Path,
     *,
     margin_mm: float = 1.5,
     scale_mm: float = 0.05,
+    field_variance: float = 0.5,
     threads: int | None = None,
     ants_path: Path | None = None,
 ) -> ShapeNormalization:
@@ -124,6 +141,9 @@ def fit_normalization(
         Saturation distance of the distance maps. Mean squares between two maps also matches their level sets away
         from the walls, which a change of size cannot satisfy, so a long distance stops the walls short; the
         pyramid's coarse levels give a short one its reach.
+    field_variance : float
+        SyN's smoothing of the accumulated field, in voxels squared; without it, a grid field can fold where ``N``
+        stretches a thin target across a wide trace.
     threads : int or None
         ITK thread count; ``None`` leaves ITK's default.
     ants_path : Path or None
@@ -161,7 +181,7 @@ def fit_normalization(
     with open(out / "normalization.log", "w") as log:
         subprocess.run(
             [_exe(ants_path, "antsRegistration"), "--dimensionality", "3", "--float", "1", "--output", f"[{prefix}]",
-             "--initial-moving-transform", str(identity), "--transform", "SyN[0.25,3,0]", *metrics,
+             "--initial-moving-transform", str(identity), "--transform", f"SyN[0.25,3,{field_variance}]", *metrics,
              "--convergence", "[100x100x100x60,1e-9,10]", "--shrink-factors", "8x4x2x1",
              "--smoothing-sigmas", "4x2x1x0vox",
              "--collapse-output-transforms", "1", "--verbose", "1"],

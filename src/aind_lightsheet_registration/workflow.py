@@ -44,7 +44,14 @@ from aind_lightsheet_registration.ccf import (
     write_color_table,
 )
 from aind_lightsheet_registration.frames import move_image, pipeline_to_zarr_transform
-from aind_lightsheet_registration.normalize import NormalizationError, ShapeNormalization, fit_normalization, through
+from aind_lightsheet_registration.normalize import (
+    TRIM_MM,
+    NormalizationError,
+    ShapeNormalization,
+    fit_normalization,
+    through,
+    trim_target,
+)
 from aind_lightsheet_registration.prepare import Normalization, brain_mask
 from aind_lightsheet_registration.register import (
     SIDECAR_NAME,
@@ -504,7 +511,17 @@ def normalize_brain(
             raise InputError(f"normalize segment {segment.name!r}: {empty} is empty on the annotation grid")
         sitk.WriteImage(source, str(fit_dir / f"{segment.slug}_source.nii.gz"), useCompression=True)
         sitk.WriteImage(target, str(fit_dir / f"{segment.slug}_target.nii.gz"), useCompression=True)
-        print(f"segment {segment.name}: normalize {volumes['source']:.2f} mm3 to {volumes['target']:.2f} mm3, {side}",
+        trimmed = sitk.Cast((target != 0) & (trim_target(source, target) == 0), sitk.sitkUInt8)
+        volumes["trimmed"] = float(sitk.GetArrayViewFromImage(trimmed).sum()) * voxel_mm3
+        if volumes["trimmed"] >= volumes["target"]:
+            raise InputError(
+                f"normalize segment {segment.name!r}: no CCF voxel lies within {TRIM_MM} mm of the traced segment"
+            )
+        if volumes["trimmed"]:
+            sitk.WriteImage(trimmed, str(fit_dir / f"{segment.slug}_trimmed.nii.gz"), useCompression=True)
+            target = sitk.Cast((target != 0) & (trimmed == 0), sitk.sitkUInt8)
+        print(f"segment {segment.name}: normalize {volumes['source']:.2f} mm3 to {volumes['target']:.2f} mm3, {side}; "
+              f"{volumes['trimmed']:.3f} mm3 of target trimmed, farther than {TRIM_MM} mm from the trace",
               flush=True)  # fmt: skip
         pairs.append((source, target))
         records.append(
@@ -514,6 +531,7 @@ def normalize_brain(
                 "hemisphere": side,
                 "source_mm3": round(volumes["source"], 3),
                 "target_mm3": round(volumes["target"], 3),
+                "trimmed_mm3": round(volumes["trimmed"], 4),
             }
         )
     try:

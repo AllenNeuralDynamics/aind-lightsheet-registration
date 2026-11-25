@@ -255,7 +255,8 @@ def test_a_normalize_segment_deforms_the_brain_and_delivers_a_chain(tmp_path):
 
     (normalized,) = record["normalized"]
     assert normalized["structures"] == ["MBA:672"] and normalized["source_mm3"] > normalized["target_mm3"]
-    assert record["normalization"]["jacobian_min"] > 0
+    # the template's core lies inside the enlarged tracing, so nothing is beyond the trim's reach
+    assert normalized["trimmed_mm3"] == 0 and record["normalization"]["jacobian_min"] > 0
     transforms = out / "ccf_test"
     # the plain triple maps the normalized brain, so IBL's names are absent and a reader of them fails loudly
     assert not any((transforms / name).exists() for _, name in IBL_NAMES.values())

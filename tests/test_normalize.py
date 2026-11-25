@@ -11,6 +11,7 @@ from aind_lightsheet_registration.normalize import (
     jacobian_determinant,
     measure,
     through,
+    trim_target,
 )
 from tests.test_register import ANTS_PATH, _ellipsoid, needs_ants
 
@@ -21,6 +22,28 @@ def _mask(radii, shape=SHAPE) -> sitk.Image:
     image = sitk.GetImageFromArray(_ellipsoid(shape, [n / 2 for n in shape], radii).astype(np.uint8))
     image.SetSpacing([0.025] * 3)
     return image
+
+
+def _protruding_target() -> tuple[sitk.Image, sitk.Image]:
+    """An inflated source and a target with a bar running 0.45 mm past the source's wall, as where a trace misses."""
+    center = [n / 2 for n in SHAPE]
+    z, y, _ = np.indices(SHAPE)
+    bar = ((z - center[0]) ** 2 + (y - center[1]) ** 2 <= 2.5**2) & (np.arange(SHAPE[2]) >= center[2])
+    target = sitk.GetImageFromArray(
+        (_ellipsoid(SHAPE, center, [6, 7, 8]) | (bar & (np.arange(SHAPE[2]) <= 61))).astype(np.uint8)
+    )
+    target.SetSpacing([0.025] * 3)
+    return _mask([9, 10, 11]), target
+
+
+def test_trim_target_drops_only_target_beyond_reach_of_the_source():
+    source, target = _protruding_target()
+    kept = sitk.GetArrayFromImage(trim_target(source, target, 0.1)) > 0
+    src, tgt = sitk.GetArrayFromImage(source) > 0, sitk.GetArrayFromImage(target) > 0
+    assert (kept <= tgt).all() and (kept[tgt & src]).all()
+    # the source's wall is at x = 43 along the bar; 0.1 mm is four voxels
+    row = kept[SHAPE[0] // 2, SHAPE[1] // 2]
+    assert row[43 + 4] and not row[43 + 5 :].any()
 
 
 def test_crop_grows_the_masks_box_by_the_margin_and_stops_at_the_image():
@@ -80,3 +103,17 @@ def test_a_folding_field_is_refused(tmp_path):
     sitk.WriteImage(image, str(tmp_path / "inverse.nii.gz"))
     with pytest.raises(NormalizationError, match="folds"):
         measure(tmp_path / "warp.nii.gz", tmp_path / "inverse.nii.gz", tmp_path, ants_path=ANTS_PATH)
+
+
+@needs_ants
+def test_target_with_no_source_folds_an_unsmoothed_n_unless_trimmed(tmp_path):
+    source, target = _protruding_target()
+    with pytest.raises(NormalizationError, match="folds"):
+        fit_normalization(
+            [(source, target)], tmp_path / "full", margin_mm=0.3, field_variance=0, threads=2, ants_path=ANTS_PATH
+        )
+    trimmed = trim_target(source, target, 0.1)
+    fit = fit_normalization(
+        [(source, trimmed)], tmp_path / "trimmed", margin_mm=0.3, field_variance=0, threads=2, ants_path=ANTS_PATH
+    )
+    assert fit.jacobian_min > 0.2 and fit.round_trip_q999_voxels < 0.2
