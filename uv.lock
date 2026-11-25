@@ -50,6 +50,7 @@ name = "aind-lightsheet-registration"
 version = "0.8.0"
 source = { editable = "." }
 dependencies = [
+    { name = "aind-ants-transform-sidecar" },
     { name = "aind-atlas-terminology" },
     { name = "aind-registration-utils" },
     { name = "aind-zarr-utils" },
@@ -104,6 +105,7 @@ types = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aind-ants-transform-sidecar", specifier = ">=0.1" },
     { name = "aind-atlas-terminology", specifier = ">=0.2" },
     { name = "aind-registration-utils", specifier = ">=0.5" },
     { name = "aind-zarr-utils", specifier = ">=0.21" },

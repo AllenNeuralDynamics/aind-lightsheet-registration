@@ -37,6 +37,13 @@ def test_rows_of_a_segment_make_a_union(tmp_path):
     assert bleed.role == "exclude" and not bleed.structures
 
 
+def test_a_normalize_segment_keeps_every_structure_and_its_hemisphere(tmp_path):
+    path = write_map(tmp_path, "segment,structure,weight,hemisphere\nventricles,VL,normalize,\nventricles,V3,,\n")
+    (ventricles,) = read_label_map(path, CCF)
+    assert ventricles.role == "normalize" and ventricles.weight is None and ventricles.hemisphere is None
+    assert [t.abbreviation for t in ventricles.structures] == ["VL", "V3"]
+
+
 def test_a_paint_segment_names_one_structure(tmp_path):
     path = write_map(tmp_path, "segment,structure,weight,hemisphere\narms,aco,Paint,left\n")
     (arms,) = read_label_map(path, CCF)

@@ -3,7 +3,9 @@
 Results go under one directory: ``prepared/`` (the brain at the working resolution), ``registration/`` (ANTs's
 inputs, warped images and log), ``<transforms_name>/`` (the transforms and their sidecar, under the names IBL ephys
 alignment preprocessing reads), ``label/`` (both sides of each label term), ``exclude/``, ``ccf_annotation/`` (CCF
-structures on the template and the brain, and on the brain with paint segments applied) and ``run.json``.
+structures on the template and the brain, and on the brain with paint segments applied) and ``run.json``. A brain with
+normalize segments adds ``normalization/`` (the fit of ``N`` and its Jacobian) and ``prepared_normalized/`` (the brain
+resampled through ``N``, which the second registration registers).
 
 A tracing's segments each trace CCF structures in the brain; :mod:`~aind_lightsheet_registration.segments` reads the
 label map naming them. A segment's template side is the union of its structures' subtrees in the lateralized CCF
@@ -23,6 +25,7 @@ from typing import Any, Literal
 
 import numpy as np
 import SimpleITK as sitk
+from aind_ants_transform_sidecar import Chain, StepAffine, StepField
 from aind_atlas_terminology import Terminology
 from aind_registration_utils.ants_cli import RegistrationConfig, SynRegistrationResult
 
@@ -41,11 +44,13 @@ from aind_lightsheet_registration.ccf import (
     write_color_table,
 )
 from aind_lightsheet_registration.frames import move_image, pipeline_to_zarr_transform
+from aind_lightsheet_registration.normalize import NormalizationError, ShapeNormalization, fit_normalization, through
 from aind_lightsheet_registration.prepare import Normalization, brain_mask
 from aind_lightsheet_registration.register import (
     SIDECAR_NAME,
     WORKING_SPACING_MM,
     LabelTerm,
+    PreparedBrain,
     Template,
     prepare_brain,
     register_to_template,
@@ -77,6 +82,17 @@ IBL_NAMES = {
     "warp": ("reg_1Warp.nii.gz", "ls_to_template_SyN_1Warp.nii.gz"),
     "inverse_warp": ("reg_1InverseWarp.nii.gz", "ls_to_template_SyN_1InverseWarp.nii.gz"),
 }
+# a normalized brain's second registration maps the normalized brain, not the brain, so it avoids IBL's names: a reader
+# of the plain triple then fails instead of silently dropping N
+NORMALIZED_NAMES = {
+    "affine": ("reg_0GenericAffine.mat", "normalized_to_template_SyN_0GenericAffine.mat"),
+    "warp": ("reg_1Warp.nii.gz", "normalized_to_template_SyN_1Warp.nii.gz"),
+    "inverse_warp": ("reg_1InverseWarp.nii.gz", "normalized_to_template_SyN_1InverseWarp.nii.gz"),
+}
+NORMALIZED_SIDECAR = "normalized_to_template_transform_information.json"
+NORMALIZATION_WARP = "ls_normalization_Warp.nii.gz"
+NORMALIZATION_INVERSE_WARP = "ls_normalization_InverseWarp.nii.gz"
+CHAIN = "ls_to_template_transform_chain.json"
 
 
 class InputError(ValueError):
@@ -358,22 +374,183 @@ def paint_annotation(
     return painted, records
 
 
-def move_to_ibl_layout(registration: Path, out: Path) -> None:
-    """Move the transforms and their sidecar into ``out`` under IBL's names."""
+def move_to_ibl_layout(
+    registration: Path,
+    out: Path,
+    names: dict[str, tuple[str, str]] = IBL_NAMES,
+    sidecar_name: str = SIDECAR_NAME,
+) -> None:
+    """Move the transforms and their sidecar into ``out``, by default under IBL's names."""
     out.mkdir(parents=True, exist_ok=True)
     sidecar = json.loads((registration / SIDECAR_NAME).read_text())
-    for stage, (old, new) in IBL_NAMES.items():
+    for stage, (old, new) in names.items():
         if sidecar["transform"][stage] != old:
             raise ValueError(f"{SIDECAR_NAME} names {sidecar['transform'][stage]}")
         (registration / old).rename(out / new)
         sidecar["transform"][stage] = new
-    (out / SIDECAR_NAME).write_text(json.dumps(sidecar))
+    (out / sidecar_name).write_text(json.dumps(sidecar))
     (registration / SIDECAR_NAME).unlink()
 
 
-def brain_to_template_args(transforms: Path) -> list[str]:
+def brain_to_template_args(transforms: Path, *, normalized: bool = False) -> list[str]:
     """Return the ``-t`` arguments mapping brain points to template points; the template is fixed, so inverted."""
-    return [f"[{transforms / IBL_NAMES['affine'][1]},1]", str(transforms / IBL_NAMES["inverse_warp"][1])]
+    if not normalized:
+        return [f"[{transforms / IBL_NAMES['affine'][1]},1]", str(transforms / IBL_NAMES["inverse_warp"][1])]
+    return [
+        str(transforms / NORMALIZATION_INVERSE_WARP),
+        f"[{transforms / NORMALIZED_NAMES['affine'][1]},1]",
+        str(transforms / NORMALIZED_NAMES["inverse_warp"][1]),
+    ]
+
+
+def deliver_transforms(registration: Path, transforms: Path, fit: ShapeNormalization | None) -> None:
+    """Move the final registration's transforms into ``transforms``; a normalized brain's also get ``N`` and a chain."""
+    if fit is None:
+        move_to_ibl_layout(registration, transforms)
+        return
+    move_to_ibl_layout(registration, transforms, NORMALIZED_NAMES, NORMALIZED_SIDECAR)
+    shutil.copy(fit.warp, transforms / NORMALIZATION_WARP)
+    shutil.copy(fit.inverse_warp, transforms / NORMALIZATION_INVERSE_WARP)
+    write_chain(transforms)
+
+
+def write_chain(transforms: Path) -> Path:
+    """Write the two point maps of a normalized brain, each in ``antsApplyTransforms`` order (first applied first).
+
+    ``template_to_brain`` resamples a brain image onto the template; ``brain_to_template`` carries brain points, and
+    the CCF annotation onto the brain.
+    """
+    affine, warp, inverse = (NORMALIZED_NAMES[k][1] for k in ("affine", "warp", "inverse_warp"))
+    chains = {
+        "template_to_brain": Chain(
+            steps=[
+                StepField(file=warp, role="forward"),
+                StepAffine(file=affine),
+                StepField(file=NORMALIZATION_WARP, role="forward"),
+            ]
+        ),
+        "brain_to_template": Chain(
+            steps=[
+                StepField(file=NORMALIZATION_INVERSE_WARP, role="inverse"),
+                StepAffine(file=affine, invert=True),
+                StepField(file=inverse, role="inverse"),
+            ]
+        ),
+    }
+    path = transforms / CHAIN
+    record = {"frame": "LPS", "units": "mm", **{k: c.model_dump() for k, c in chains.items()}}
+    path.write_text(json.dumps(record, indent=2) + "\n")
+    return path
+
+
+@dataclass(frozen=True)
+class NormalizedBrain:
+    """What the second registration reads: the brain resampled through ``N`` if there is one, else as prepared."""
+
+    fit: ShapeNormalization | None
+    prepared: PreparedBrain
+    exclude: Path | None
+    terms: list[LabelTerm]
+    records: list[dict[str, Any]]
+
+
+def normalize_brain(
+    segments: list[Segment],
+    masks: dict[str, sitk.Image],
+    prepared: PreparedBrain,
+    unguided: Path,
+    out: Path,
+    *,
+    atlas: CcfAtlas | None,
+    exclude: Path | None,
+    terms: list[LabelTerm],
+    threads: int | None = None,
+    ants_path: Path | None = None,
+) -> NormalizedBrain:
+    """Fit ``N`` to the normalize segments and resample the brain, the exclusion mask and label terms through it.
+
+    Without normalize segments everything passes through unchanged. Each segment's target is its structures in the
+    CCF that the unguided registration in ``unguided`` places on the brain, on the annotation's grid; ``masks`` are in
+    the Zarr frame.
+    """
+    if not any(s.role == "normalize" for s in segments):
+        return NormalizedBrain(None, prepared, exclude, terms, [])
+    if atlas is None:
+        raise InputError("normalize segments need the CCF atlas")
+    grid = grid_like(prepared.corrected, atlas.spacing_mm)
+    to_template = [f"[{unguided / 'reg_0GenericAffine.mat'},1]", str(unguided / "reg_1InverseWarp.nii.gz")]
+    placed = compact_on(atlas, grid, to_template, ants_path=ants_path)
+    signed = sitk.GetArrayFromImage(signed_ids(placed, atlas.values))
+    midline = tissue_midline(prepared.mask)
+    fit_dir = out / "normalization"
+    fit_dir.mkdir(parents=True, exist_ok=True)
+    voxel_mm3 = float(np.prod(grid.GetSpacing()))
+    pairs, records = [], []
+    for segment in segments:
+        if segment.role != "normalize":
+            continue
+        mask = masks[segment.name]
+        side = choose_hemisphere(segment, left_fraction(mask, midline))
+        target = sitk.GetImageFromArray(template_side(signed, atlas.terminology, segment, side).astype(np.uint8))
+        target.CopyInformation(grid)
+        fraction = sitk.Resample(sitk.Cast(mask != 0, sitk.sitkFloat32), grid, sitk.Transform(), sitk.sitkLinear, 0.0)
+        source = sitk.Cast(fraction >= 0.5, sitk.sitkUInt8)
+        volumes = {
+            k: float(sitk.GetArrayViewFromImage(m).sum()) * voxel_mm3
+            for k, m in (("source", source), ("target", target))
+        }
+        if not volumes["source"] or not volumes["target"]:
+            empty = "segment" if not volumes["source"] else "its structures' CCF on the brain"
+            raise InputError(f"normalize segment {segment.name!r}: {empty} is empty on the annotation grid")
+        sitk.WriteImage(source, str(fit_dir / f"{segment.slug}_source.nii.gz"), useCompression=True)
+        sitk.WriteImage(target, str(fit_dir / f"{segment.slug}_target.nii.gz"), useCompression=True)
+        print(f"segment {segment.name}: normalize {volumes['source']:.2f} mm3 to {volumes['target']:.2f} mm3, {side}",
+              flush=True)  # fmt: skip
+        pairs.append((source, target))
+        records.append(
+            {
+                "segment": segment.name,
+                "structures": [t.identifier for t in segment.structures],
+                "hemisphere": side,
+                "source_mm3": round(volumes["source"], 3),
+                "target_mm3": round(volumes["target"], 3),
+            }
+        )
+    try:
+        fit = fit_normalization(pairs, fit_dir, threads=threads, ants_path=ants_path)
+    except NormalizationError as err:
+        raise InputError(f"{err}; check the normalize segments against {fit_dir}") from err
+    print(f"normalization: {json.dumps(fit.record())}", flush=True)
+    moved = out / "prepared_normalized"
+    corrected = through(prepared.corrected, fit.warp, moved / "brain_n4.nii.gz", label=False, ants_path=ants_path)
+    normalized = PreparedBrain(
+        downsampled=corrected,
+        corrected=corrected,
+        normalized=through(
+            prepared.normalized, fit.warp, moved / "brain_normalized.nii.gz", label=False, ants_path=ants_path
+        ),
+        mask=through(prepared.mask, fit.warp, moved / "brain_mask.nii.gz", label=True, ants_path=ants_path),
+        front_end=moved / "front_end.json",
+    )
+    shutil.copy(prepared.front_end, normalized.front_end)
+    moved_exclude = None
+    if exclude is not None:
+        moved_exclude = through(exclude, fit.warp, exclude.with_name("exclude_normalized_zarr_frame.nii.gz"),
+                                label=True, ants_path=ants_path)  # fmt: skip
+    moved_terms = [
+        replace(
+            t,
+            brain=through(
+                t.brain,
+                fit.warp,
+                t.brain.with_name(f"{t.name}_brain_normalized.nii.gz"),
+                label=True,
+                ants_path=ants_path,
+            ),
+        )
+        for t in terms
+    ]
+    return NormalizedBrain(fit, normalized, moved_exclude, moved_terms, records)
 
 
 def register_fusion(
@@ -450,6 +627,7 @@ def register_fusion(
     segments, masks = label_segments(tracing, terminology) if terminology is not None else ([], {})
     traced = [s for s in segments if s.role == "trace"]
     painting = [s for s in segments if s.role == "paint"]
+    normalizing = [s for s in segments if s.role == "normalize"]
     if painting and not write_annotation:
         raise InputError("paint segments edit the CCF annotation on the brain, which write_annotation turns off")
     out.mkdir(parents=True, exist_ok=True)
@@ -495,17 +673,19 @@ def register_fusion(
             to_zarr_frame(sitk.ReadImage(str(exclude_mask)), frame, zarr_uri, nd_metadata) != 0, sitk.sitkUInt8
         )
     tissue = sitk.ReadImage(str(prepared.mask), sitk.sitkUInt8)
-    check_in_tissue({f"segment {s.name!r}": masks[s.name] for s in painting}, tissue)
+    check_in_tissue({f"segment {s.name!r}": masks[s.name] for s in painting + normalizing}, tissue)
     exclude = excluded_tissue(excluded, out / "exclude", tissue)
 
-    def register(terms: list[LabelTerm], check: bool) -> SynRegistrationResult:
+    def register(
+        terms: list[LabelTerm], check: bool, brain: PreparedBrain = prepared, excluded: Path | None = exclude
+    ) -> SynRegistrationResult:
         return register_to_template(
-            prepared,
+            brain,
             template,
             out / "registration",
             config=config,
             labels=terms,
-            exclude=exclude,
+            exclude=excluded,
             orientation_check=check,
             threads=threads,
             ants_path=ants_path,
@@ -521,19 +701,35 @@ def register_fusion(
         verdict = "misfit, term added" if term.name in misfit else "agrees, no term"
         print(f"segment {segment.name}: surface {fit.surface_mm:.2f} mm, Dice {fit.dice:.2f}, {verdict}", flush=True)
     kept = share_weight([t for t in labels if t.name in misfit], tracing.weight) if tracing else []
-    if kept:
-        shutil.move(out / "registration", out / "registration_unguided")
-        result = register(kept, False)  # the unguided registration checked the axes
-        durations.append(result.duration_seconds)
     weights = {t.name: t.weight for t in kept}
+    second: NormalizedBrain | None = None
+    if kept or normalizing:
+        shutil.move(out / "registration", out / "registration_unguided")
+        second = normalize_brain(
+            segments,
+            masks,
+            prepared,
+            out / "registration_unguided",
+            out,
+            atlas=atlas,
+            exclude=exclude,
+            terms=kept,
+            threads=threads,
+            ants_path=ants_path,
+        )
+        # the unguided registration checked the axes
+        result = register(second.terms, False, second.prepared, second.exclude)
+        durations.append(result.duration_seconds)
+    shape_fit = None if second is None else second.fit
     transforms = out / transforms_name
-    move_to_ibl_layout(out / "registration", transforms)
+    deliver_transforms(out / "registration", transforms, shape_fit)
     if atlas is not None and template_ccf is not None and write_annotation:
         annotation = out / "ccf_annotation"
         annotation.mkdir(parents=True, exist_ok=True)
         sitk.WriteImage(template_ccf, str(annotation / ANNOTATION_TEMPLATE), useCompression=True)
         brain_grid = grid_like(prepared.corrected, atlas.spacing_mm)
-        brain_ccf = compact_on(atlas, brain_grid, brain_to_template_args(transforms), ants_path=ants_path)
+        to_template = brain_to_template_args(transforms, normalized=shape_fit is not None)
+        brain_ccf = compact_on(atlas, brain_grid, to_template, ants_path=ants_path)
         sitk.WriteImage(brain_ccf, str(annotation / ANNOTATION_BRAIN), useCompression=True)
         write_color_table(atlas, annotation / COLOR_TABLE)
         if painting:
@@ -565,11 +761,13 @@ def register_fusion(
         ],
         "excluded_segments": [s.name for s in segments if s.role == "exclude"],
         "painted": painted_records,
+        "normalized": [] if second is None else second.records,
+        "normalization": None if shape_fit is None else shape_fit.record(),
         "exclude_mask": None if exclude_mask is None else str(exclude_mask),
         "ccf_terminology": None if terminology is None else terminology.version,
         "syn_update_field_variance": None if config.syn is None else config.syn.update_field_variance,
         "syn_total_field_variance": None if config.syn is None else config.syn.total_field_variance,
-        "label_frame": frame if traced or exclude or painting else None,
+        "label_frame": frame if traced or exclude or painting or normalizing else None,
         "ccf_annotation": template_ccf is not None and write_annotation,
         "aind_lightsheet_registration": version("aind-lightsheet-registration"),
         "aind_atlas_terminology": version("aind-atlas-terminology"),

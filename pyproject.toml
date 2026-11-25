@@ -16,6 +16,7 @@ readme = "README.md"
 version = "0.8.0"
 
 dependencies = [
+    "aind-ants-transform-sidecar>=0.1",
     "aind-atlas-terminology>=0.2",
     "aind-registration-utils>=0.5",
     "aind-zarr-utils>=0.21",

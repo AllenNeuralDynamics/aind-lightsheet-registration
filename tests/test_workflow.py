@@ -17,7 +17,15 @@ from aind_lightsheet_registration.ccf import (
 )
 from aind_lightsheet_registration.reader import finish_downsampling, read_level
 from aind_lightsheet_registration.register import SIDECAR_NAME
-from aind_lightsheet_registration.workflow import IBL_NAMES, InputError, Tracing, register_fusion
+from aind_lightsheet_registration.workflow import (
+    CHAIN,
+    IBL_NAMES,
+    NORMALIZATION_INVERSE_WARP,
+    NORMALIZED_NAMES,
+    InputError,
+    Tracing,
+    register_fusion,
+)
 from tests.conftest import ND_METADATA, write_pyramid
 from tests.test_register import ANTS_PATH, _ellipsoid, needs_ants
 
@@ -32,27 +40,27 @@ FAST = RegistrationConfig(
 )
 
 
-def _brain_array(shape) -> np.ndarray:
-    """A bright ellipsoid with a darker core, so the images have structure to match."""
+def _brain_array(shape, core: float = 0.15) -> np.ndarray:
+    """A bright ellipsoid with a darker core ``core`` of its shape across, so the images have structure to match."""
     center = [n / 2 for n in shape]
     outer = _ellipsoid(shape, center, [n * 0.4 for n in shape])
-    inner = _ellipsoid(shape, center, [n * 0.15 for n in shape])
+    inner = _ellipsoid(shape, center, [n * core for n in shape])
     return np.where(inner, 600.0, np.where(outer, 2000.0, 50.0))
 
 
-def _fusion(tmp_path) -> str:
+def _fusion(tmp_path, core: float = 0.15) -> str:
     """A fused channel at 25 µm whose level 1 is the 50 µm working grid."""
-    base = _brain_array(tuple(2 * n for n in SHAPE_50)).astype(np.uint16)
+    base = _brain_array(tuple(2 * n for n in SHAPE_50), core).astype(np.uint16)
     path = tmp_path / "channel.ome.zarr"
     write_pyramid(path, base, 2, base_spacing_um=(25.0, 25.0, 25.0))
     return str(path)
 
 
-def _atlas(tmp_path, template: sitk.Image) -> CcfAtlas:
+def _atlas(tmp_path, template: sitk.Image, cp: float = 0.3) -> CcfAtlas:
     """CP in both hemispheres inside ACB on the template at 25 µm, with an identity template -> CCF registration."""
     shape = tuple(2 * n for n in SHAPE_50)
     compact = np.zeros(shape, np.uint16)
-    core = _ellipsoid(shape, [n / 2 for n in shape], [n * 0.3 for n in shape])
+    core = _ellipsoid(shape, [n / 2 for n in shape], [n * cp for n in shape])
     x_index = np.indices(shape)[2]
     left_is_high_index = template.GetDirection()[0] > 0  # LPS +x is left
     left = (x_index >= shape[2] / 2) if left_is_high_index else (x_index < shape[2] / 2)
@@ -77,15 +85,15 @@ def _atlas(tmp_path, template: sitk.Image) -> CcfAtlas:
     return CcfAtlas(path, to_ccf, TERMINOLOGY)
 
 
-def _inputs(tmp_path):
-    uri = _fusion(tmp_path)
+def _inputs(tmp_path, brain_core: float = 0.15, cp: float = 0.3):
+    uri = _fusion(tmp_path, brain_core)
     # the template is the brain at 50 µm in the frame the reader gives it
     grid = finish_downsampling(read_level(uri, ND_METADATA, 0.05).image, 0.05)
     template = sitk.GetImageFromArray(_brain_array(SHAPE_50).astype(np.float32))
     template.CopyInformation(grid)
     template_path = tmp_path / "template_50.nii.gz"
     sitk.WriteImage(template, str(template_path))
-    return uri, template_path, _atlas(tmp_path, template), grid
+    return uri, template_path, _atlas(tmp_path, template, cp), grid
 
 
 @needs_ants
@@ -217,3 +225,50 @@ def test_misfit_segments_share_the_label_weight_in_a_second_registration(tmp_pat
     assert (out / "registration_unguided").is_dir()
     inputs = json.loads((out / "registration" / "inputs.json").read_text())
     assert [t["weight"] for t in inputs["labels"]] == pytest.approx([0.3, 0.1])
+
+
+@needs_ants
+def test_a_normalize_segment_deforms_the_brain_and_delivers_a_chain(tmp_path):
+    # CP is the template's dark core; the brain's dark core is enlarged, and traced as such
+    uri, template_path, atlas, grid = _inputs(tmp_path, brain_core=0.25, cp=0.15)
+    enlarged = _ellipsoid(SHAPE_50, [n / 2 for n in SHAPE_50], [n * 0.25 for n in SHAPE_50]).astype(np.uint8)
+    tracing_image = sitk.GetImageFromArray(enlarged)
+    tracing_image.CopyInformation(grid)
+    sitk.WriteImage(tracing_image, str(tmp_path / "tracing.nii.gz"))
+    (tmp_path / "map.csv").write_text("segment,structure,weight\n1,CP,normalize\n")
+
+    out = tmp_path / "out"
+    record = register_fusion(
+        uri,
+        ND_METADATA,
+        out,
+        template_image=template_path,
+        atlas=atlas,
+        tracing=Tracing(tmp_path / "tracing.nii.gz", label_map=tmp_path / "map.csv"),
+        frame="zarr",
+        config=FAST,
+        orientation_check=False,
+        transforms_name="ccf_test",
+        threads=1,
+        ants_path=ANTS_PATH,
+    )
+
+    (normalized,) = record["normalized"]
+    assert normalized["structures"] == ["MBA:672"] and normalized["source_mm3"] > normalized["target_mm3"]
+    assert record["normalization"]["jacobian_min"] > 0
+    transforms = out / "ccf_test"
+    # the plain triple maps the normalized brain, so IBL's names are absent and a reader of them fails loudly
+    assert not any((transforms / name).exists() for _, name in IBL_NAMES.values())
+    for _, name in NORMALIZED_NAMES.values():
+        assert (transforms / name).is_file()
+    chain = json.loads((transforms / CHAIN).read_text())
+    assert [s["file"] for s in chain["brain_to_template"]["steps"]] == [
+        NORMALIZATION_INVERSE_WARP,
+        NORMALIZED_NAMES["affine"][1],
+        NORMALIZED_NAMES["inverse_warp"][1],
+    ]
+    assert (out / "registration_unguided").is_dir() and (out / "prepared_normalized" / "brain_mask.nii.gz").is_file()
+    # normalized, CP fills the enlarged core the image shows
+    brain_ccf = sitk.GetArrayFromImage(sitk.ReadImage(str(out / "ccf_annotation" / ANNOTATION_BRAIN)))
+    cp = np.isin(brain_ccf, [1, 2]).sum() * 0.025**3
+    assert cp == pytest.approx(normalized["source_mm3"], rel=0.1)
