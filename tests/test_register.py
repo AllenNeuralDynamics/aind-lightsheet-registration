@@ -248,3 +248,39 @@ def test_a_label_outside_tissue_is_refused(tmp_path):
             fixed_tissue=paths["tissue"],
             moving_tissue=paths["tissue"],
         )
+
+
+@pytest.mark.parametrize("with_label", [True, False])
+def test_label_terms_register_images_winsorized_in_advance(tmp_path, monkeypatch, with_label):
+    """ANTs' own winsorizing would rescale the distance maps too, so with label terms only the images are clipped."""
+    image, label = _phantom((0.0, 0.0, 0.0), spacing=0.05)
+    template = Template(tmp_path / "template.nii.gz", tmp_path / "template_mask.nii.gz")
+    sitk.WriteImage(image, str(template.image))
+    sitk.WriteImage(label, str(template.mask))
+    brain = PreparedBrain.in_dir(tmp_path / "brain")
+    brain.mask.parent.mkdir()
+    sitk.WriteImage(image, str(brain.normalized))
+    sitk.WriteImage(label, str(brain.mask))
+    seen = {}
+
+    def capture(fixed, moving, prefix, config, **kwargs):
+        seen.update(fixed=fixed, moving=moving, config=config, extra=kwargs["extra_metrics"])
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr("aind_lightsheet_registration.register.build_registration", capture)
+    labels = [LabelTerm("ac", template.mask, brain.mask, weight=0.2)] if with_label else []
+    with pytest.raises(RuntimeError, match="captured"):
+        register_to_template(
+            brain, template, tmp_path / "reg", working_spacing_mm=0.05, orientation_check=False, labels=labels
+        )
+
+    if not with_label:
+        assert seen["config"].winsorize == registration_config().winsorize
+        return
+    assert seen["config"].winsorize is None
+    for path in (seen["fixed"], seen["moving"]):
+        values = sitk.GetArrayFromImage(sitk.ReadImage(str(path)))
+        assert values.min() == 0.0 and values.max() == pytest.approx(1.0)
+    (metric,) = seen["extra"]
+    distance = sitk.GetArrayFromImage(sitk.ReadImage(str(metric.moving)))
+    assert distance.min() < -0.9 and distance.max() > 0.9

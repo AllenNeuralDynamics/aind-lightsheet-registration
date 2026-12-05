@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import SimpleITK as sitk
 from aind_registration_utils.ants_cli import (
     ExtraMetric,
@@ -345,6 +346,12 @@ def register_to_template(
         expected_orientation=expected_orientation,
         exclude=exclude,
     )
+    if labels and config.winsorize is not None:
+        # ANTs winsorizes and rescales every metric's images, so each distance map's boundary would land at a value
+        # set by its structure's depth, and the term would fit a contour inside the larger structure to the smaller
+        fixed = winsorize(fixed, config.winsorize, out_dir / "inputs" / "template_winsorized.nii.gz")
+        moving = winsorize(moving, config.winsorize, out_dir / "inputs" / "brain_winsorized.nii.gz")
+        config = config.model_copy(update={"winsorize": None})
     reg = build_registration(
         fixed,
         moving,
@@ -516,6 +523,15 @@ def _block_factor(spacing: tuple[float, ...], working_spacing_mm: float) -> int:
     if factor < 1 or any(abs(r - factor) > 1e-3 for r in ratios):
         raise ValueError(f"working spacing {working_spacing_mm} mm is not a whole multiple of {spacing} mm")
     return factor
+
+
+def winsorize(image: Path, quantiles: tuple[float, float], out: Path) -> Path:
+    """Write ``image`` clipped at its ``quantiles`` and rescaled to [0, 1], as ANTs' winsorizing does."""
+    loaded = sitk.ReadImage(str(image), sitk.sitkFloat32)
+    low, high = np.quantile(sitk.GetArrayViewFromImage(loaded), quantiles)
+    scaled = (_clip(loaded, (float(low), float(high))) - float(low)) / max(float(high - low), np.finfo(np.float32).tiny)
+    sitk.WriteImage(sitk.Cast(scaled, sitk.sitkFloat32), str(out))
+    return out
 
 
 def _range(image: sitk.Image) -> tuple[float, float]:
