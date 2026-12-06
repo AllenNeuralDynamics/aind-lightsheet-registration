@@ -102,6 +102,11 @@ NORMALIZATION_INVERSE_WARP = "ls_normalization_InverseWarp.nii.gz"
 CHAIN = "ls_to_template_transform_chain.json"
 
 
+# a normalize target's weight beside the image metric's 1, apart from the trace terms' share: the target only
+# repeats where the unguided registration put the structure, so it need not yield to traces of other structures
+NORMALIZE_WEIGHT = 0.5
+
+
 class InputError(ValueError):
     """The run's inputs contradict each other or the data; raised before preparing the brain where it can be."""
 
@@ -458,6 +463,7 @@ class NormalizedBrain:
     prepared: PreparedBrain
     exclude: Path | None
     terms: list[LabelTerm]
+    targets: list[LabelTerm]
     records: list[dict[str, Any]]
 
 
@@ -471,6 +477,7 @@ def normalize_brain(
     atlas: CcfAtlas | None,
     exclude: Path | None,
     terms: list[LabelTerm],
+    template_ccf: sitk.Image | None = None,
     threads: int | None = None,
     ants_path: Path | None = None,
 ) -> NormalizedBrain:
@@ -478,12 +485,17 @@ def normalize_brain(
 
     Without normalize segments everything passes through unchanged. Each segment's target is its structures in the
     CCF that the unguided registration in ``unguided`` places on the brain, on the annotation's grid; ``masks`` are in
-    the Zarr frame.
+    the Zarr frame. Each target also becomes a label term against its structures on ``template_ccf``, at the
+    segment's relative weight: the image metric alone fits a normal-sized structure to the normalized brain, which
+    gives back the part of the target the unguided registration had already stretched toward the damage.
     """
     if not any(s.role == "normalize" for s in segments):
-        return NormalizedBrain(None, prepared, exclude, terms, [])
+        return NormalizedBrain(None, prepared, exclude, terms, [], [])
     if atlas is None:
         raise InputError("normalize segments need the CCF atlas")
+    if template_ccf is None:
+        raise InputError("normalize segments need the CCF annotation on the template")
+    template_signed = sitk.GetArrayFromImage(signed_ids(template_ccf, atlas.values))
     grid = grid_like(prepared.corrected, atlas.spacing_mm)
     to_template = [f"[{unguided / 'reg_0GenericAffine.mat'},1]", str(unguided / "reg_1InverseWarp.nii.gz")]
     placed = compact_on(atlas, grid, to_template, ants_path=ants_path)
@@ -492,7 +504,7 @@ def normalize_brain(
     fit_dir = out / "normalization"
     fit_dir.mkdir(parents=True, exist_ok=True)
     voxel_mm3 = float(np.prod(grid.GetSpacing()))
-    pairs, records = [], []
+    pairs, records, target_terms = [], [], []
     for segment in segments:
         if segment.role != "normalize":
             continue
@@ -511,6 +523,15 @@ def normalize_brain(
             raise InputError(f"normalize segment {segment.name!r}: {empty} is empty on the annotation grid")
         sitk.WriteImage(source, str(fit_dir / f"{segment.slug}_source.nii.gz"), useCompression=True)
         sitk.WriteImage(target, str(fit_dir / f"{segment.slug}_target.nii.gz"), useCompression=True)
+        structure = sitk.GetImageFromArray(
+            template_side(template_signed, atlas.terminology, segment, side).astype(np.uint8)
+        )
+        structure.CopyInformation(template_ccf)
+        sitk.WriteImage(structure, str(fit_dir / f"{segment.slug}_template.nii.gz"), useCompression=True)
+        target_path, template_path = (fit_dir / f"{segment.slug}_{k}.nii.gz" for k in ("target", "template"))
+        target_terms.append(
+            LabelTerm(f"{segment.slug}_target", template_path, target_path, weight=segment.weight or 1.0)
+        )
         trimmed = sitk.Cast((target != 0) & (trim_target(source, target) == 0), sitk.sitkUInt8)
         volumes["trimmed"] = float(sitk.GetArrayViewFromImage(trimmed).sum()) * voxel_mm3
         if volumes["trimmed"] >= volumes["target"]:
@@ -568,7 +589,7 @@ def normalize_brain(
         )
         for t in terms
     ]
-    return NormalizedBrain(fit, normalized, moved_exclude, moved_terms, records)
+    return NormalizedBrain(fit, normalized, moved_exclude, moved_terms, target_terms, records)
 
 
 def register_fusion(
@@ -666,7 +687,7 @@ def register_fusion(
         compute_kwargs=compute,
     )
     template_ccf = None
-    if atlas is not None and (traced or write_annotation):
+    if atlas is not None and (traced or normalizing or write_annotation):
         template_ccf = compact_on(atlas, grid_like(template_image, atlas.spacing_mm), ants_path=ants_path)
     masks = {name: to_zarr_frame(mask, frame, zarr_uri, nd_metadata) for name, mask in masks.items()}
     labels: list[LabelTerm] = []
@@ -718,8 +739,8 @@ def register_fusion(
         fit = agreement[term.name]
         verdict = "misfit, term added" if term.name in misfit else "agrees, no term"
         print(f"segment {segment.name}: surface {fit.surface_mm:.2f} mm, Dice {fit.dice:.2f}, {verdict}", flush=True)
-    kept = share_weight([t for t in labels if t.name in misfit], tracing.weight) if tracing else []
-    weights = {t.name: t.weight for t in kept}
+    kept = [t for t in labels if t.name in misfit]
+    weights: dict[str, float] = {}
     second: NormalizedBrain | None = None
     if kept or normalizing:
         shutil.move(out / "registration", out / "registration_unguided")
@@ -732,11 +753,15 @@ def register_fusion(
             atlas=atlas,
             exclude=exclude,
             terms=kept,
+            template_ccf=template_ccf,
             threads=threads,
             ants_path=ants_path,
         )
+        shared = share_weight(second.terms, tracing.weight) if tracing else []
+        shared += share_weight(second.targets, NORMALIZE_WEIGHT)
+        weights = {t.name: t.weight for t in shared}
         # the unguided registration checked the axes
-        result = register(second.terms, False, second.prepared, second.exclude)
+        result = register(shared, False, second.prepared, second.exclude)
         durations.append(result.duration_seconds)
     shape_fit = None if second is None else second.fit
     transforms = out / transforms_name

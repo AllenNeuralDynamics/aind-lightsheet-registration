@@ -229,9 +229,10 @@ def test_misfit_segments_share_the_label_weight_in_a_second_registration(tmp_pat
 
 @needs_ants
 def test_a_normalize_segment_deforms_the_brain_and_delivers_a_chain(tmp_path):
-    # CP is the template's dark core; the brain's dark core is enlarged, and traced as such
-    uri, template_path, atlas, grid = _inputs(tmp_path, brain_core=0.25, cp=0.15)
-    enlarged = _ellipsoid(SHAPE_50, [n / 2 for n in SHAPE_50], [n * 0.25 for n in SHAPE_50]).astype(np.uint8)
+    # CP is the template's dark core; the brain's dark core is enlarged past what the unguided SyN stretches CP to,
+    # and traced as such; CP spans several distance-map scales, or the term cannot be told from noise
+    uri, template_path, atlas, grid = _inputs(tmp_path, brain_core=0.36, cp=0.2)
+    enlarged = _ellipsoid(SHAPE_50, [n / 2 for n in SHAPE_50], [n * 0.36 for n in SHAPE_50]).astype(np.uint8)
     tracing_image = sitk.GetImageFromArray(enlarged)
     tracing_image.CopyInformation(grid)
     sitk.WriteImage(tracing_image, str(tmp_path / "tracing.nii.gz"))
@@ -269,7 +270,11 @@ def test_a_normalize_segment_deforms_the_brain_and_delivers_a_chain(tmp_path):
         NORMALIZED_NAMES["inverse_warp"][1],
     ]
     assert (out / "registration_unguided").is_dir() and (out / "prepared_normalized" / "brain_mask.nii.gz").is_file()
-    # normalized, CP fills the enlarged core the image shows
-    brain_ccf = sitk.GetArrayFromImage(sitk.ReadImage(str(out / "ccf_annotation" / ANNOTATION_BRAIN)))
-    cp = np.isin(brain_ccf, [1, 2]).sum() * 0.025**3
-    assert cp == pytest.approx(normalized["source_mm3"], rel=0.1)
+    # normalized, CP grows from where the unguided registration left it into the enlarged core the image shows
+    brain_annotation = sitk.ReadImage(str(out / "ccf_annotation" / ANNOTATION_BRAIN))
+    cp = np.isin(sitk.GetArrayFromImage(brain_annotation), [1, 2])
+    traced = sitk.GetArrayFromImage(
+        sitk.Resample(tracing_image, brain_annotation, sitk.Transform(), sitk.sitkNearestNeighbor)
+    ).astype(bool)
+    assert cp.sum() * 0.025**3 > normalized["target_mm3"]
+    assert 2 * (cp & traced).sum() / (cp.sum() + traced.sum()) > 0.85
