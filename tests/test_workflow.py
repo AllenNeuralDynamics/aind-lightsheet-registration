@@ -21,9 +21,11 @@ from aind_lightsheet_registration.workflow import (
     CHAIN,
     IBL_NAMES,
     NORMALIZATION_INVERSE_WARP,
+    NORMALIZATION_WARP,
     NORMALIZED_NAMES,
     InputError,
     Tracing,
+    compose_field,
     register_fusion,
 )
 from tests.conftest import ND_METADATA, write_pyramid
@@ -259,10 +261,28 @@ def test_a_normalize_segment_deforms_the_brain_and_delivers_a_chain(tmp_path):
     # the template's core lies inside the enlarged tracing, so nothing is beyond the trim's reach
     assert normalized["trimmed_mm3"] == 0 and record["normalization"]["jacobian_min"] > 0
     transforms = out / "ccf_test"
-    # the plain triple maps the normalized brain, so IBL's names are absent and a reader of them fails loudly
-    assert not any((transforms / name).exists() for _, name in IBL_NAMES.values())
-    for _, name in NORMALIZED_NAMES.values():
+    for _, name in (*IBL_NAMES.values(), *NORMALIZED_NAMES.values()):
         assert (transforms / name).is_file()
+    assert (transforms / SIDECAR_NAME).is_file()
+    # IBL's pair folds N into its warps, so it moves points as the chain does, both ways
+    affine, warp, inverse = (str(transforms / NORMALIZED_NAMES[k][1]) for k in ("affine", "warp", "inverse_warp"))
+    ibl_affine, ibl_warp, ibl_inverse = (str(transforms / name) for _, name in IBL_NAMES.values())
+    n_warp, n_inverse = str(transforms / NORMALIZATION_WARP), str(transforms / NORMALIZATION_INVERSE_WARP)
+    pairs = {
+        "brain_to_template": ([n_inverse, f"[{affine},1]", inverse], [f"[{ibl_affine},1]", ibl_inverse]),
+        "template_to_brain": ([warp, affine, n_warp], [ibl_warp, ibl_affine]),
+    }
+    for direction, (chain_steps, pair_steps) in pairs.items():
+        fields = [
+            sitk.GetArrayFromImage(
+                sitk.ReadImage(str(compose_field(tmp_path / f"{direction}_{k}.nii.gz", tmp_path / "tracing.nii.gz",
+                                                 steps, ANTS_PATH)))
+            )
+            for k, steps in (("chain", chain_steps), ("pair", pair_steps))
+        ]  # fmt: skip
+        error_mm = np.linalg.norm(fields[0] - fields[1], axis=-1)
+        # resampling the folded field once costs under a 50 µm voxel at q99 on this coarse synthetic
+        assert np.quantile(error_mm, 0.99) < 0.05 and error_mm.max() < 0.1, direction
     chain = json.loads((transforms / CHAIN).read_text())
     assert [s["file"] for s in chain["brain_to_template"]["steps"]] == [
         NORMALIZATION_INVERSE_WARP,

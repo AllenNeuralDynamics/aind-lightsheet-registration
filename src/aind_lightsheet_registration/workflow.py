@@ -5,7 +5,7 @@ inputs, warped images and log), ``<transforms_name>/`` (the transforms and their
 alignment preprocessing reads), ``label/`` (both sides of each label term), ``exclude/``, ``ccf_annotation/`` (CCF
 structures on the template and the brain, and on the brain with paint segments applied) and ``run.json``. A brain with
 normalize segments adds ``normalization/`` (the fit of ``N`` and its Jacobian) and ``prepared_normalized/`` (the brain
-resampled through ``N``, which the second registration registers).
+resampled through ``N``, which the second registration registers); its IBL pair has ``N`` folded into both warps.
 
 A tracing's segments each trace CCF structures in the brain; :mod:`~aind_lightsheet_registration.segments` reads the
 label map naming them. A segment's template side is the union of its structures' subtrees in the lateralized CCF
@@ -89,8 +89,8 @@ IBL_NAMES = {
     "warp": ("reg_1Warp.nii.gz", "ls_to_template_SyN_1Warp.nii.gz"),
     "inverse_warp": ("reg_1InverseWarp.nii.gz", "ls_to_template_SyN_1InverseWarp.nii.gz"),
 }
-# a normalized brain's second registration maps the normalized brain, not the brain, so it avoids IBL's names: a reader
-# of the plain triple then fails instead of silently dropping N
+# a normalized brain's second registration maps the normalized brain, not the brain; it keeps these names, and IBL's
+# names get the brain's own pair, with N folded into the warps
 NORMALIZED_NAMES = {
     "affine": ("reg_0GenericAffine.mat", "normalized_to_template_SyN_0GenericAffine.mat"),
     "warp": ("reg_1Warp.nii.gz", "normalized_to_template_SyN_1Warp.nii.gz"),
@@ -404,19 +404,21 @@ def move_to_ibl_layout(
     (registration / SIDECAR_NAME).unlink()
 
 
-def brain_to_template_args(transforms: Path, *, normalized: bool = False) -> list[str]:
+def brain_to_template_args(transforms: Path) -> list[str]:
     """Return the ``-t`` arguments mapping brain points to template points; the template is fixed, so inverted."""
-    if not normalized:
-        return [f"[{transforms / IBL_NAMES['affine'][1]},1]", str(transforms / IBL_NAMES["inverse_warp"][1])]
-    return [
-        str(transforms / NORMALIZATION_INVERSE_WARP),
-        f"[{transforms / NORMALIZED_NAMES['affine'][1]},1]",
-        str(transforms / NORMALIZED_NAMES["inverse_warp"][1]),
-    ]
+    return [f"[{transforms / IBL_NAMES['affine'][1]},1]", str(transforms / IBL_NAMES["inverse_warp"][1])]
 
 
-def deliver_transforms(registration: Path, transforms: Path, fit: ShapeNormalization | None) -> None:
-    """Move the final registration's transforms into ``transforms``; a normalized brain's also get ``N`` and a chain."""
+def deliver_transforms(
+    registration: Path, transforms: Path, fit: ShapeNormalization | None, *, ants_path: Path | None = None
+) -> None:
+    """Move the final registration's transforms into ``transforms`` under IBL's names.
+
+    A normalized brain's registration maps the normalized brain, so it is kept under :data:`NORMALIZED_NAMES` beside
+    ``N`` and a chain, and IBL's names get the brain's own pair: the same affine ``A`` with ``N`` folded into each
+    warp. Brain points then go ``A⁻¹`` then ``W⁻¹ ∘ A⁻¹ ∘ N⁻¹ ∘ A``, the chain ``N⁻¹, A⁻¹, W⁻¹`` exactly up to
+    resampling the fields once, so readers of the plain pair need no change.
+    """
     if fit is None:
         move_to_ibl_layout(registration, transforms)
         return
@@ -424,6 +426,27 @@ def deliver_transforms(registration: Path, transforms: Path, fit: ShapeNormaliza
     shutil.copy(fit.warp, transforms / NORMALIZATION_WARP)
     shutil.copy(fit.inverse_warp, transforms / NORMALIZATION_INVERSE_WARP)
     write_chain(transforms)
+    affine, warp, inverse = (transforms / NORMALIZED_NAMES[k][1] for k in ("affine", "warp", "inverse_warp"))
+    n_warp, n_inverse = transforms / NORMALIZATION_WARP, transforms / NORMALIZATION_INVERSE_WARP
+    shutil.copy(affine, transforms / IBL_NAMES["affine"][1])
+    # antsApplyTransforms applies its -t arguments left to right; each warp keeps its own grid
+    compose_field(transforms / IBL_NAMES["warp"][1], warp, [warp, affine, n_warp, f"[{affine},1]"], ants_path)
+    compose_field(
+        transforms / IBL_NAMES["inverse_warp"][1], inverse, [affine, n_inverse, f"[{affine},1]", inverse], ants_path
+    )
+    sidecar = json.loads((transforms / NORMALIZED_SIDECAR).read_text())
+    # N resampled the brain onto its own grid, so the normalized brain's domain is the brain's
+    for stage, (_, name) in IBL_NAMES.items():
+        sidecar["transform"][stage] = name
+    (transforms / SIDECAR_NAME).write_text(json.dumps(sidecar))
+
+
+def compose_field(out: Path, reference: Path, steps: list[str | Path], ants_path: Path | None = None) -> Path:
+    """Write ``steps``, in ``antsApplyTransforms`` order, as one displacement field on ``reference``'s grid."""
+    exe = str(ants_path / "antsApplyTransforms") if ants_path else "antsApplyTransforms"
+    args = [exe, "-d", "3", "-r", str(reference), "-o", f"[{out},1]"]
+    subprocess.run([*args, *(a for step in steps for a in ("-t", str(step)))], check=True, stdout=subprocess.DEVNULL)
+    return out
 
 
 def write_chain(transforms: Path) -> Path:
@@ -765,13 +788,13 @@ def register_fusion(
         durations.append(result.duration_seconds)
     shape_fit = None if second is None else second.fit
     transforms = out / transforms_name
-    deliver_transforms(out / "registration", transforms, shape_fit)
+    deliver_transforms(out / "registration", transforms, shape_fit, ants_path=ants_path)
     if atlas is not None and template_ccf is not None and write_annotation:
         annotation = out / "ccf_annotation"
         annotation.mkdir(parents=True, exist_ok=True)
         sitk.WriteImage(template_ccf, str(annotation / ANNOTATION_TEMPLATE), useCompression=True)
         brain_grid = grid_like(prepared.corrected, atlas.spacing_mm)
-        to_template = brain_to_template_args(transforms, normalized=shape_fit is not None)
+        to_template = brain_to_template_args(transforms)
         brain_ccf = compact_on(atlas, brain_grid, to_template, ants_path=ants_path)
         sitk.WriteImage(brain_ccf, str(annotation / ANNOTATION_BRAIN), useCompression=True)
         write_color_table(atlas, annotation / COLOR_TABLE)
