@@ -114,7 +114,8 @@ def trim_target(source: sitk.Image, target: sitk.Image, reach_mm: float = TRIM_M
     outside = sitk.SignedMaurerDistanceMap(
         sitk.Cast(source != 0, sitk.sitkUInt8), insideIsPositive=False, squaredDistance=False, useImageSpacing=True
     )
-    return sitk.Cast((target != 0) & (outside <= reach_mm), sitk.sitkUInt8)
+    trimmed: sitk.Image = sitk.Cast((target != 0) & (outside <= reach_mm), sitk.sitkUInt8)
+    return trimmed
 
 
 def fit_normalization(
