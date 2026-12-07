@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v0.9.0 (2026-12-07)
+
+### BREAKING CHANGE
+
+- a label map's weights are relative shares of the tracing's
+weight instead of absolute ANTs weights, and a segment that already fits
+gets no term.
+
+### Feat
+
+- fold the shape normalization into IBL's transform pair
+- pull a normalized structure toward its target in the second registration
+- normalize a damaged structure's shape before the second registration
+- **workflow**: add label terms only for segments the image metric misfits
+- **segments**: paint a traced structure over the brain's CCF annotation
+- **workflow**: register a fusion with traced segments and place CCF on the brain
+
+### Fix
+
+- type the trimmed target mask for mypy
+- winsorize images before ANTs when label terms are registered
+- keep the shape normalization from folding on real traces
+
 ## v0.8.0 (2026-11-18)
 
 ### Feat
