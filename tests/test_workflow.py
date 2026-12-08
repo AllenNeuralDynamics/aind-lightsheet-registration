@@ -23,6 +23,7 @@ from aind_lightsheet_registration.workflow import (
     NORMALIZATION_INVERSE_WARP,
     NORMALIZATION_WARP,
     NORMALIZED_NAMES,
+    Agreement,
     InputError,
     Tracing,
     compose_field,
@@ -134,7 +135,7 @@ def test_a_traced_segment_becomes_a_one_sided_term_and_ccf_lands_on_the_brain(tm
     (label,) = record["labels"]
     assert label["hemisphere"] == "left" and label["structures"] == ["MBA:672"]
     # brain and template are the same shape, so the segment already fits and gets no term
-    assert label["unguided_surface_mm"] <= 0.1 and label["weight"] is None
+    assert label["unguided_surface_mm"] <= 0.1 and label["unguided_dice"] >= 0.7 and label["weight"] is None
     assert not (out / "registration_unguided").exists()
     template_side = sitk.GetArrayFromImage(sitk.ReadImage(str(out / "label" / "CP_template.nii.gz")))
     assert template_side.sum() == (sitk.GetArrayFromImage(sitk.ReadImage(str(atlas.annotation))) == 1).sum()
@@ -146,6 +147,19 @@ def test_a_traced_segment_becomes_a_one_sided_term_and_ccf_lands_on_the_brain(tm
     assert (out / "ccf_annotation" / ANNOTATION_TEMPLATE).is_file()
     assert (out / "ccf_annotation" / COLOR_TABLE).is_file()
     assert json.loads((out / "run.json").read_text()) == record
+
+
+@pytest.mark.parametrize(
+    ("surface_mm", "dice", "agrees"),
+    [(0.09, 0.8, True), (0.09, 0.62, False), (0.2, 0.9, False)],
+)
+def test_a_segment_agrees_only_when_close_and_overlapping(tmp_path, surface_mm, dice, agrees):
+    tracing = Tracing(tmp_path / "tracing.nii.gz")
+    assert Agreement(surface_mm, dice).agrees(tracing) is agrees
+
+
+def test_a_zero_dice_floor_judges_by_distance_alone(tmp_path):
+    assert Agreement(0.09, 0.3).agrees(Tracing(tmp_path / "tracing.nii.gz", agree_dice=0))
 
 
 def test_a_tracing_without_structures_is_refused_before_any_work(tmp_path):

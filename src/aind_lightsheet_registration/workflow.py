@@ -77,8 +77,10 @@ from aind_lightsheet_registration.segments import (
 )
 
 Frame = Literal["pipeline", "zarr"]
-# a traced segment whose surface lies this close to its structure's after an unguided registration agrees
+# a traced segment agrees with its structure after an unguided registration when its surface lies this close and
+# they overlap at least this much; a small structure can sit within the distance at poor overlap
 AGREE_MM = 0.1
+AGREE_DICE = 0.7
 # quantile of the surface distances compared with it
 AGREE_QUANTILE = 0.9
 # as write_label_terms requires of label terms; a bleed lies in tissue
@@ -128,8 +130,10 @@ class Tracing:
         length before weighting, so the terms take ``weight / (1 + weight)`` of every SyN update however close
         they already fit. A label map's weights split it between segments.
     agree_mm : float
-        A segment whose surface lies within this of its structure's after an unguided registration gets no term;
-        0 gives every segment one.
+        A segment whose surface lies within this of its structure's after an unguided registration, at a Dice of
+        at least ``agree_dice``, gets no term; 0 gives every segment one.
+    agree_dice : float
+        The overlap a segment within ``agree_mm`` needs to get no term; 0 judges by distance alone.
     """
 
     image: Path
@@ -137,6 +141,7 @@ class Tracing:
     structures: tuple[str, ...] = ()
     weight: float = 0.3
     agree_mm: float = AGREE_MM
+    agree_dice: float = AGREE_DICE
 
 
 def label_segments(tracing: Tracing | None, terminology: Terminology) -> tuple[list[Segment], dict[str, sitk.Image]]:
@@ -244,6 +249,10 @@ class Agreement:
 
     surface_mm: float
     dice: float
+
+    def agrees(self, tracing: Tracing) -> bool:
+        """Whether the fit is close enough, by ``tracing``'s thresholds, that a term would only push noise."""
+        return self.surface_mm <= tracing.agree_mm and self.dice >= tracing.agree_dice
 
 
 def measure_agreement(term: LabelTerm, result: SynRegistrationResult, *, ants_path: Path | None = None) -> Agreement:
@@ -757,7 +766,7 @@ def register_fusion(
     result = register([], orientation_check)
     durations = [result.duration_seconds]
     agreement = {term.name: measure_agreement(term, result, ants_path=ants_path) for term in labels}
-    misfit = {name for name, fit in agreement.items() if tracing is None or fit.surface_mm > tracing.agree_mm}
+    misfit = {name for name, fit in agreement.items() if tracing is None or not fit.agrees(tracing)}
     for segment, term in zip(traced, labels, strict=True):
         fit = agreement[term.name]
         verdict = "misfit, term added" if term.name in misfit else "agrees, no term"
